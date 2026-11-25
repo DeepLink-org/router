@@ -16,6 +16,7 @@ static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 /// Core worker abstraction that represents a backend service
+#[allow(clippy::double_must_use)] // async_trait generates futures that already have must_use.
 #[async_trait]
 pub trait Worker: Send + Sync + fmt::Debug {
     /// Get the worker's URL
@@ -444,6 +445,7 @@ impl Worker for BasicWorker {
         self.load_counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[allow(deprecated)] // Keep fetch_update for supported Rust toolchains.
     fn decrement_load(&self) {
         self.load_counter
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {

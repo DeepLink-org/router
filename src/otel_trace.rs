@@ -1,11 +1,8 @@
 //! OpenTelemetry tracing integration.
 
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, OnceLock,
 };
 
 use anyhow::Result;
@@ -17,9 +14,13 @@ use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{
     propagation::{BaggagePropagator, TraceContextPropagator},
     runtime,
-    trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, Tracer as SdkTracer, TracerProvider},
+    trace::{
+        BatchConfig, BatchConfigBuilder, BatchSpanProcessor, Sampler, Tracer as SdkTracer,
+        TracerProvider,
+    },
     Resource,
 };
+use std::time::Duration;
 use tracing::{Metadata, Subscriber};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{
@@ -367,6 +368,15 @@ fn router_resource(resource: Resource) -> Resource {
     resource.merge(&Resource::new(identity))
 }
 
+fn batch_config(delay: Option<&str>) -> BatchConfig {
+    let mut config = BatchConfigBuilder::default();
+    if delay.and_then(|value| value.parse::<u64>().ok()) == Some(0) {
+        eprintln!("OTEL_BSP_SCHEDULE_DELAY=0 is invalid; using the SDK default of 5000 ms");
+        config = config.with_scheduled_delay(Duration::from_secs(5));
+    }
+    config.build()
+}
+
 /// Build OTel provider and tracer without mutating global state.
 pub fn prepare_otel(trace_config: &TraceConfig) -> Result<PreparedOtel> {
     anyhow::ensure!(
@@ -394,13 +404,10 @@ pub fn prepare_otel(trace_config: &TraceConfig) -> Result<PreparedOtel> {
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create OTLP exporter: {e}"))?;
 
-    let batch_config = BatchConfigBuilder::default()
-        .with_scheduled_delay(Duration::from_millis(500))
-        .with_max_export_batch_size(64)
-        .build();
-
+    // Keep SDK settings except zero delay, which panics Tokio's interval.
+    let delay = std::env::var("OTEL_BSP_SCHEDULE_DELAY").ok();
     let span_processor = BatchSpanProcessor::builder(exporter, runtime::Tokio)
-        .with_batch_config(batch_config)
+        .with_batch_config(batch_config(delay.as_deref()))
         .build();
 
     // Filter SDK/environment resource attributes before filling Router identity.
@@ -424,11 +431,36 @@ pub fn prepare_otel(trace_config: &TraceConfig) -> Result<PreparedOtel> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)] // Keep provider setup close to its tests.
 mod tests {
+    use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
     use opentelemetry::{Key, KeyValue};
-    use opentelemetry_sdk::Resource;
+    use opentelemetry_sdk::{
+        runtime,
+        testing::trace::InMemorySpanExporter,
+        trace::{BatchSpanProcessor, TracerProvider},
+        Resource,
+    };
+    use std::time::Duration;
 
-    use super::{bounded_tracestate, router_resource};
+    use super::{batch_config, bounded_tracestate, router_resource};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_export_delay_keeps_batch_worker_running() {
+        let exporter = InMemorySpanExporter::default();
+        let processor = BatchSpanProcessor::builder(exporter.clone(), runtime::Tokio)
+            .with_batch_config(batch_config(Some("0")))
+            .build();
+        let provider = TracerProvider::builder()
+            .with_span_processor(processor)
+            .build();
+        let mut span = provider.tracer("test").start("request");
+        span.end();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(provider.force_flush().iter().all(Result::is_ok));
+        assert_eq!(exporter.get_finished_spans().unwrap().len(), 1);
+        let _ = provider.shutdown();
+    }
 
     #[test]
     fn vendor_state_keeps_complete_entries_within_contract_limits() {

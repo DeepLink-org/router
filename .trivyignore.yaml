@@ -1,0 +1,13 @@
+# pip 26.3 vendors only pkg_resources from setuptools 70.3.0. These three
+# packaging/install CVEs concern code not present in that stripped copy.
+# Keep scanning pip's other vendored dependencies and the installed setuptools.
+vulnerabilities:
+  - id: CVE-2025-47273
+    purls:
+      - 'pkg:pypi/setuptools@70.3.0'
+  - id: CVE-2026-59890
+    purls:
+      - 'pkg:pypi/setuptools@70.3.0'
+  - id: GHSA-xmj3-9gf7-h52w
+    purls:
+      - 'pkg:pypi/setuptools@70.3.0'

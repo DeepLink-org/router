@@ -27,6 +27,7 @@ pub use http::{openai_router, pd_router, pd_types, router};
 ///
 /// This trait is separate from RouterTrait to allow Send futures
 /// for use in service discovery and other background tasks
+#[allow(clippy::double_must_use)] // async_trait generates futures that already have must_use.
 #[async_trait]
 pub trait WorkerManagement: Send + Sync {
     /// Add a worker to the router
@@ -43,6 +44,7 @@ pub trait WorkerManagement: Send + Sync {
 ///
 /// This trait provides a unified interface for routing requests,
 /// regardless of whether it's a regular router or PD router.
+#[allow(clippy::double_must_use)] // async_trait generates futures that already have must_use.
 #[async_trait]
 pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
     /// Get a reference to self as Any for downcasting
