@@ -1,9 +1,10 @@
 # Command-line reference
 
-The router has two CLI entry points:
+The project provides Rust and Python launchers:
 
-- The **Rust binary**, built with `cargo build --release --bin vllm-router`, uses
-  [clap declarations in `src/main.rs`](../src/main.rs).
+- The **Rust binaries**, built with `cargo build --release --bins`, share
+  [clap declarations in `src/main.rs`](../src/main.rs). `vllm-router` defaults to vLLM;
+  `lmdeploy-router` defaults to LMDeploy. Explicit `--backend` overrides either default.
 - The **Python launcher**, installed by `pip install vllm-router`, uses
   [argparse declarations in `router_args.py`](../py_src/vllm_router/router_args.py).
   `python -m vllm_router.launch_router` invokes the same launcher. It starts the
@@ -14,8 +15,8 @@ Both install an executable named `vllm-router`. Check which executable is on
 your `PATH` before copying flags between installations. Their options are
 similar, but they are not interchangeable. In particular:
 
-- Rust accepts `rendezvous_hash`; Python does not. Both support `kv_aware` in regular and P/D routing. Rust also exposes backend
-  selection, tracing, API-key validation URLs, history storage and profiling.
+- Rust accepts `rendezvous_hash`; Python does not. Both support `kv_aware` in regular and P/D routing. Rust also exposes
+  tracing, API-key validation URLs, history storage and profiling.
 - Python exposes `--mini-lb`, queue settings and the token bucket refill rate.
   The Rust CLI fixes queue size at `100`, queue timeout at `60` seconds, and
   leaves the refill rate unset (it falls back to `max_concurrent_requests`).
@@ -76,8 +77,8 @@ while an earlier request is still running, even with `--max-concurrent-requests 
 | `--worker-startup-timeout-secs` | `u64` | `600` | `integer` | `600` | Time in seconds to wait for workers to become ready. |
 | `--worker-startup-check-interval` | `u64` | `30` | `integer` | `30` | Seconds between worker startup checks; also controls regular-router `power_of_two` load polling. |
 | `--intra-node-data-parallel-size` | `usize` | `1` | `integer` | `1` | DP replicas per worker URL; values greater than 1 enable DP-aware routing. |
-| `--backend` | `vllm, trtllm, openai, anthropic` | `vllm` | — | — | Select the backend; `trtllm` and `anthropic` currently warn and fall back to regular routing. |
-| `--runtime` | `vllm, trtllm, openai, anthropic` | `vllm` | — | — | Alias for `--backend`, with the same choices and default. |
+| `--backend` | `vllm, lmdeploy, trtllm, openai, anthropic` | `unset` | `vllm, lmdeploy` | `unset` | Select the backend; `trtllm` and `anthropic` currently warn and fall back to regular routing. |
+| `--runtime` | `vllm, lmdeploy, trtllm, openai, anthropic` | `unset` | — | — | Alias for `--backend`, with the same choices and default. |
 | `--mini-lb` | — | — | `flag` | `false` | Use the Python debug load balancer instead of the Rust extension; it does not implement the full router feature set. |
 | `--enable-igw` | `flag` | `false` | `flag` | `false` | Enable Inference Gateway mode for multi-model routing. |
 | `--history-backend` | `memory, none` | `memory` | — | — | Inference Gateway history storage: in-memory storage or no storage. |
@@ -97,9 +98,9 @@ and the Rust OpenAI backend use different configuration paths. See
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
-| `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded` | `unset` | PD prefill policy; unset inherits `--policy`. |
-| `--decode-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded` | `unset` | PD decode policy; unset inherits `--policy`. |
+| `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, sticky_least_loaded_requests` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
+| `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, sticky_least_loaded_requests` | `unset` | PD prefill policy; unset inherits `--policy`. |
+| `--decode-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, sticky_least_loaded_requests` | `unset` | PD decode policy; unset inherits `--policy`. |
 | `--router-temperature` | `f64` | `0.0` | `float` | `0.0` | KV-aware selection temperature for regular routing and PD prefill; zero selects the lowest-cost worker. |
 | `--kv-penalty-host` | `f64` | `0.8` | `float` | `0.8` | Host-tier KV transfer credit for kv_aware. |
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | External-tier KV transfer credit for kv_aware. |
@@ -129,7 +130,7 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
 | `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration configuration for Rust E+PD or E/P/D routing. |
-| `--vllm-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Enable vLLM prefill/decode (PD) routing. |
+| `--vllm-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Legacy vLLM P/D selector; implies backend vllm unless explicit. |
 | `--prefill` | `URL [PORT or none] (repeatable)` | `[]` | `string [1..] (repeatable)` | `unset` | Add one prefill URL and optional bootstrap port: `--prefill URL [PORT]`. Omit the port or pass `none` for no bootstrap port. |
 | `--decode` | `string (repeatable)` | `[]` | `string (repeatable)` | `unset` | Add one decode URL per occurrence: `--decode URL`. |
 | `--vllm-discovery-address` | `string` | `unset` | `string` | `unset` | ZMQ registration address for vLLM workers, e.g. `0.0.0.0:30001`. |
@@ -140,7 +141,7 @@ PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. For static configuration, provide both prefill and decode workers:
 
 ```bash
-vllm-router --vllm-pd-disaggregation \
+vllm-router --backend vllm --pd-disaggregation \
   --prefill http://prefill-1:8000 9000 \
   --prefill http://prefill-2:8000 none \
   --decode http://decode-1:8001 --decode http://decode-2:8001 \
@@ -274,3 +275,26 @@ types, accepted choices, defaults and list/repeat syntax against the Rust
 declarations and the actual Python argument parser. It runs in CI and needs
 only Python's standard library. Descriptions and runtime fallbacks still need
 review when behavior changes.
+
+## Backend selection and compatibility
+
+Use `--backend vllm|lmdeploy` with `--pd-disaggregation`. Legacy P/D selectors imply their
+backend when none is supplied; an incompatible explicit backend is rejected. Discovery is vLLM-only;
+migration/RDMA/GDR options are LMDeploy-only. Their mode defaults remain RDMA, RoCE and GDR enabled.
+Python defaults to vLLM; Rust keeps the executable-name default. Explicit `--backend` wins.
+
+| Option | Rust value | Rust default | Python value | Python default | Description |
+| --- | --- | --- | --- | --- | --- |
+| `--disable-gdr` | `flag` | `false` | `flag` | `unset` | Disable LMDeploy GDR (enabled by default). |
+| `--discovery-address` | `string` | `unset` | `string` | `unset` | vLLM ZMQ discovery address. |
+| `--dummy-prefill` | `flag` | `false` | `flag` | `false` | Use LMDeploy dummy prefill. |
+| `--lmdeploy-backend` | — | — | `flag` | `false` | Legacy compatibility name; use the backend-neutral option where available. |
+| `--lmdeploy-disable-gdr` | `flag` | `false` | `flag` | `unset` | Legacy compatibility name; use the backend-neutral option where available. |
+| `--lmdeploy-dummy-prefill` | `flag` | `false` | `flag` | `false` | Legacy compatibility name; use the backend-neutral option where available. |
+| `--lmdeploy-migration-protocol` | `rdma, nvlink` | `unset` | `rdma, nvlink` | `unset` | Legacy compatibility name; use the backend-neutral option where available. |
+| `--lmdeploy-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Legacy compatibility name; use the backend-neutral option where available. |
+| `--lmdeploy-rdma-link-type` | `ib, roce` | `unset` | `ib, roce` | `unset` | Legacy compatibility name; use the backend-neutral option where available. |
+| `--migration-protocol` | `rdma, nvlink` | `unset` | `rdma, nvlink` | `unset` | LMDeploy migration protocol (mode default: rdma). |
+| `--pd-disaggregation` | `flag` | `false` | `flag` | `false` | Enable the P/D protocol selected by backend. |
+| `--rdma-link-type` | `ib, roce` | `unset` | `ib, roce` | `unset` | LMDeploy RDMA link type (mode default: roce). |
+| `--sticky-load-metric` | `sessions, requests` | `unset` | `sessions, requests` | `unset` | Override sticky placement metric; sessions for vLLM, requests for LMDeploy. |

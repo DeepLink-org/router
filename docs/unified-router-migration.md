@@ -7,8 +7,9 @@ The LMDeploy source is organization main `3fca460`; personal main was fast-forwa
 
 - `vllm-router` defaults to the vLLM backend; `lmdeploy-router` defaults to LMDeploy.
 - `--backend lmdeploy` selects the LMDeploy wire adapter explicitly.
-- `--lmdeploy-pd-disaggregation` selects LMDeploy P/D; vLLM P/D flags cannot be combined with it.
-  An explicit non-LMDeploy backend with LMDeploy P/D is rejected.
+- `--pd-disaggregation` enables P/D for the selected `--backend vllm|lmdeploy`.
+  The old framework-specific P/D selectors remain hidden compatibility options. An old selector
+  implies its backend when none is supplied and conflicts with a different explicit backend.
 - Historical assistant messages use `reasoning` for vLLM and `reasoning_content` for LMDeploy.
   The LMDeploy HTTP Chat handler prefers a string reasoning_content, including the empty string.
 - `--policy sticky_least_loaded --sticky-load-metric sessions|requests` selects the load metric.
@@ -45,9 +46,14 @@ The wheel selects only the lmdeploy-router binary, using maturin >= 1.16 target 
 https://www.maturin.rs/config#targets
 
 Python also exposes `lmdeploy_backend`, `lmdeploy_pd_disaggregation` and the migration transport
-settings through `RouterArgs`. CLI equivalents use `--lmdeploy-*`; `--lmdeploy-disable-gdr`
-sets `lmdeploy_with_gdr=False`. Python `sticky_least_loaded_requests` explicitly selects request
-load, and the LMDeploy `Router.from_args` wrapper applies the LMDeploy default.
+settings through `RouterArgs`. Public CLI names are `--backend`, `--pd-disaggregation`,
+`--discovery-address`,
+`--migration-protocol`, `--rdma-link-type`, `--disable-gdr` and `--dummy-prefill`.
+Legacy framework-prefixed names remain accepted. Transport defaults stay RDMA/RoCE with GDR
+enabled for LMDeploy; unsupported backend-specific options are rejected. Python `RouterArgs`
+and `Router` keyword arguments expose the canonical names as snake_case, including `with_gdr`.
+Python `sticky_least_loaded_requests` explicitly selects request load, and the LMDeploy
+`Router.from_args` wrapper applies the LMDeploy default.
 
 ## Validation boundary
 

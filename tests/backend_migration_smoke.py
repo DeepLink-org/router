@@ -81,12 +81,12 @@ def run(binary, backend, override, pd=False, raw_only=False):
     if pd:
         decode = ThreadingHTTPServer(('127.0.0.1', 0), Worker)
         threading.Thread(target=decode.serve_forever, daemon=True).start()
-        args += ['--lmdeploy-pd-disaggregation', '--prefill',
+        args += ['--backend', override or backend, '--pd-disaggregation', '--prefill',
                  f'http://127.0.0.1:{worker.server_port}', '--decode',
                  f'http://127.0.0.1:{decode.server_port}']
     else:
         args += ['--worker-urls', f'http://127.0.0.1:{worker.server_port}']
-    if override:
+    if override and not pd:
         args += ['--backend', override]
     env = dict(os.environ, NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
     env.pop('OTEL_EXPORTER_OTLP_ENDPOINT', None)

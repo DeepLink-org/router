@@ -6,7 +6,8 @@
 A high-performance and light-weight request forwarding system for vLLM large scale deployments, providing advanced load balancing methods and prefill/decode disaggregation support.
 
 For this branch's vLLM/LMDeploy entrypoints, patch provenance and packaging, see the
-[v0.1.17 migration guide](docs/unified-router-migration.md).
+[v0.1.17 migration guide](docs/unified-router-migration.md) and
+[Router 整理说明](docs/router-consolidation.zh-CN.md).
 
 ### Key Features
 

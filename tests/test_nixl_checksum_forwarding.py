@@ -141,7 +141,9 @@ class TestNixlChecksumForwarding(unittest.TestCase):
             cls.process = subprocess.Popen(
                 [
                     str(binary),
-                    "--vllm-pd-disaggregation",
+                    "--backend",
+                    "vllm",
+                    "--pd-disaggregation",
                     "--prefill",
                     f"http://127.0.0.1:{cls.servers[0].server_port}",
                     "--decode",

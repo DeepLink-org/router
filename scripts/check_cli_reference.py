@@ -31,7 +31,14 @@ def python_options():
     module.RouterArgs.add_cli_args(parser)
     result = {}
     for action in parser._actions:
-        if isinstance(action, (argparse._HelpAction, argparse._StoreTrueAction)):
+        if isinstance(
+            action,
+            (
+                argparse._HelpAction,
+                argparse._StoreTrueAction,
+                argparse._StoreFalseAction,
+            ),
+        ):
             value = "flag"
         elif action.choices:
             value = ", ".join(action.choices)
@@ -71,6 +78,10 @@ def rust_options():
             (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), "KvConnector"
         ),
     }
+    for name in ("LMDeployMigrationProtocol", "LMDeployRdmaLinkType"):
+        enums[name] = rust_enum(
+            (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), name
+        )
     fields = re.findall(
         r"#\[arg\((.*?)\)\][^\n]*\n\s*(\w+): ([^\n]+),", body, re.DOTALL
     )
@@ -86,6 +97,8 @@ def rust_options():
             value = ", ".join(re.findall(r'"([^"]+)"', choices[1]))
         elif field_type in enums:
             value = ", ".join(enums[field_type])
+        elif field_type.startswith("Option<") and field_type[7:-1] in enums:
+            value = ", ".join(enums[field_type[7:-1]])
         else:
             if field_type == "bool":
                 value = "flag"
