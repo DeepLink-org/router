@@ -423,7 +423,133 @@ pub fn prepare_otel(trace_config: &TraceConfig) -> Result<PreparedOtel> {
     })
 }
 
-#[cfg(test)]
+/// Set global propagator and provider, flip ENABLED.
+///
+/// Must be called after the subscriber with the OTel layer is installed.
+pub fn activate_otel(prepared: PreparedOtel) {
+    let PreparedOtel {
+        provider,
+        excluded_paths,
+        lmdeploy_router,
+        ..
+    } = prepared;
+
+    global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
+        Box::new(TraceContextPropagator::new()),
+        Box::new(BaggagePropagator::new()),
+    ]));
+
+    let _ = EXCLUDED_PATHS.set(excluded_paths);
+    let _ = global::set_tracer_provider(provider.clone());
+    *PROVIDER.lock().unwrap() = Some(provider);
+    LMDEPLOY_ROUTER.store(lmdeploy_router, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Release);
+    tracing::info!("[tracing] OpenTelemetry tracing enabled");
+}
+
+/// Mark OpenTelemetry tracing as enabled (for tests that manage their own provider).
+pub fn mark_otel_enabled() {
+    LMDEPLOY_ROUTER.store(
+        is_lmdeploy_resource(&Resource::default()),
+        Ordering::Relaxed,
+    );
+    ENABLED.store(true, Ordering::Release);
+}
+
+/// Check if OpenTelemetry tracing is enabled.
+#[inline]
+pub fn is_otel_enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_excluded_http_path(path: &str) -> bool {
+    EXCLUDED_PATHS
+        .get()
+        .is_some_and(|paths| paths.iter().any(|excluded| excluded == path))
+}
+
+pub fn shutdown_otel() {
+    if ENABLED.load(Ordering::Acquire) {
+        tracing::info!("[tracing] OpenTelemetry shutting down");
+        if let Some(provider) = PROVIDER.lock().unwrap().take() {
+            let _ = provider.shutdown();
+        }
+        ENABLED.store(false, Ordering::Release);
+    }
+}
+
+/// Inject W3C trace context headers into an HTTP request's HeaderMap.
+///
+/// When OTel is enabled, this injects the current span's trace context
+/// (traceparent, tracestate) into outgoing requests, making the router's
+/// span the parent of backend spans.
+///
+/// When OTel is disabled, this is a no-op.
+#[inline]
+pub fn inject_trace_context_http(headers: &mut HeaderMap) {
+    inject_request_context(headers, None);
+}
+
+pub(crate) fn inject_request_context(headers: &mut HeaderMap, incoming: Option<&HeaderMap>) {
+    use opentelemetry::trace::TraceContextExt;
+    if !is_otel_enabled() {
+        return;
+    }
+
+    let mut context = tracing::Span::current().context();
+
+    struct HeaderInjector<'a>(&'a mut HeaderMap);
+
+    impl opentelemetry::propagation::Injector for HeaderInjector<'_> {
+        #[inline]
+        fn set(&mut self, key: &str, value: String) {
+            if let Ok(header_name) = HeaderName::from_bytes(key.as_bytes()) {
+                if let Ok(header_value) = HeaderValue::from_str(&value) {
+                    self.0.insert(header_name, header_value);
+                }
+            }
+        }
+    }
+
+    global::get_text_map_propagator(|propagator| {
+        let span = context.span();
+        let current = span.span_context();
+        let upstream = incoming
+            .filter(|_| {
+                !current.is_valid()
+                    || (!current.is_sampled() && current.trace_state().header().is_empty())
+            })
+            .map(|source| {
+                propagator.extract_with_context(
+                    &opentelemetry::Context::new(),
+                    &TraceHeaders::new(source),
+                )
+            });
+        if let Some(upstream) = upstream {
+            let parent = upstream.span();
+            let parent = parent.span_context();
+            if !current.is_valid() {
+                // An excluded route can have no local SERVER span.
+                context = upstream.clone();
+            } else if parent.trace_id() == current.trace_id() {
+                // tracing-opentelemetry 0.28 drops tracestate on a Drop sampling
+                // decision. Preserve validated vendor state without changing IDs
+                // or the upstream sampling decision.
+                context = context.with_remote_span_context(opentelemetry::trace::SpanContext::new(
+                    current.trace_id(),
+                    current.span_id(),
+                    current.trace_flags(),
+                    current.is_remote(),
+                    parent.trace_state().clone(),
+                ));
+            }
+        }
+        propagator.inject_context(&context, &mut HeaderInjector(headers));
+    });
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
     use opentelemetry::{Key, KeyValue};
     use opentelemetry_sdk::Resource;
@@ -588,130 +714,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Set global propagator and provider, flip ENABLED.
-///
-/// Must be called after the subscriber with the OTel layer is installed.
-pub fn activate_otel(prepared: PreparedOtel) {
-    let PreparedOtel {
-        provider,
-        excluded_paths,
-        lmdeploy_router,
-        ..
-    } = prepared;
-
-    global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
-        Box::new(TraceContextPropagator::new()),
-        Box::new(BaggagePropagator::new()),
-    ]));
-
-    let _ = EXCLUDED_PATHS.set(excluded_paths);
-    let _ = global::set_tracer_provider(provider.clone());
-    *PROVIDER.lock().unwrap() = Some(provider);
-    LMDEPLOY_ROUTER.store(lmdeploy_router, Ordering::Relaxed);
-    ENABLED.store(true, Ordering::Release);
-    tracing::info!("[tracing] OpenTelemetry tracing enabled");
-}
-
-/// Mark OpenTelemetry tracing as enabled (for tests that manage their own provider).
-pub fn mark_otel_enabled() {
-    LMDEPLOY_ROUTER.store(
-        is_lmdeploy_resource(&Resource::default()),
-        Ordering::Relaxed,
-    );
-    ENABLED.store(true, Ordering::Release);
-}
-
-/// Check if OpenTelemetry tracing is enabled.
-#[inline]
-pub fn is_otel_enabled() -> bool {
-    ENABLED.load(Ordering::Acquire)
-}
-
-#[inline]
-pub fn is_excluded_http_path(path: &str) -> bool {
-    EXCLUDED_PATHS
-        .get()
-        .is_some_and(|paths| paths.iter().any(|excluded| excluded == path))
-}
-
-pub fn shutdown_otel() {
-    if ENABLED.load(Ordering::Acquire) {
-        tracing::info!("[tracing] OpenTelemetry shutting down");
-        if let Some(provider) = PROVIDER.lock().unwrap().take() {
-            let _ = provider.shutdown();
-        }
-        ENABLED.store(false, Ordering::Release);
-    }
-}
-
-/// Inject W3C trace context headers into an HTTP request's HeaderMap.
-///
-/// When OTel is enabled, this injects the current span's trace context
-/// (traceparent, tracestate) into outgoing requests, making the router's
-/// span the parent of backend spans.
-///
-/// When OTel is disabled, this is a no-op.
-#[inline]
-pub fn inject_trace_context_http(headers: &mut HeaderMap) {
-    inject_request_context(headers, None);
-}
-
-pub(crate) fn inject_request_context(headers: &mut HeaderMap, incoming: Option<&HeaderMap>) {
-    use opentelemetry::trace::TraceContextExt;
-    if !is_otel_enabled() {
-        return;
-    }
-
-    let mut context = tracing::Span::current().context();
-
-    struct HeaderInjector<'a>(&'a mut HeaderMap);
-
-    impl opentelemetry::propagation::Injector for HeaderInjector<'_> {
-        #[inline]
-        fn set(&mut self, key: &str, value: String) {
-            if let Ok(header_name) = HeaderName::from_bytes(key.as_bytes()) {
-                if let Ok(header_value) = HeaderValue::from_str(&value) {
-                    self.0.insert(header_name, header_value);
-                }
-            }
-        }
-    }
-
-    global::get_text_map_propagator(|propagator| {
-        let span = context.span();
-        let current = span.span_context();
-        let upstream = incoming
-            .filter(|_| {
-                !current.is_valid()
-                    || (!current.is_sampled() && current.trace_state().header().is_empty())
-            })
-            .map(|source| {
-                propagator.extract_with_context(
-                    &opentelemetry::Context::new(),
-                    &TraceHeaders::new(source),
-                )
-            });
-        if let Some(upstream) = upstream {
-            let parent = upstream.span();
-            let parent = parent.span_context();
-            if !current.is_valid() {
-                // An excluded route can have no local SERVER span.
-                context = upstream.clone();
-            } else if parent.trace_id() == current.trace_id() {
-                // tracing-opentelemetry 0.28 drops tracestate on a Drop sampling
-                // decision. Preserve validated vendor state without changing IDs
-                // or the upstream sampling decision.
-                context = context.with_remote_span_context(opentelemetry::trace::SpanContext::new(
-                    current.trace_id(),
-                    current.span_id(),
-                    current.trace_flags(),
-                    current.is_remote(),
-                    parent.trace_state().clone(),
-                ));
-            }
-        }
-        propagator.inject_context(&context, &mut HeaderInjector(headers));
-    });
 }

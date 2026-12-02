@@ -140,6 +140,7 @@ impl RouterFactory {
     }
 
     /// Create an LMD (lmdeploy) PD router with static URLs
+    #[allow(clippy::too_many_arguments)] // Preserve the migrated factory interface.
     pub async fn create_lmdeploy_pd_router(
         prefill_urls: &[String],
         decode_urls: &[String],

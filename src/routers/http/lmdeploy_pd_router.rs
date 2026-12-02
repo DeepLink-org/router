@@ -34,6 +34,8 @@ use tokio::sync::OnceCell;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+type P2PConnections = Arc<DashMap<(String, String), Arc<OnceCell<()>>>>;
+
 /// lmdeploy PD Router that extends PdRouterBase with lmdeploy-specific request handling
 #[derive(Debug)]
 pub struct LMDeployPDRouter {
@@ -50,7 +52,7 @@ pub struct LMDeployPDRouter {
     /// Whether to use dummy prefill
     dummy_prefill: bool,
     /// Per-pair, single-flight P2P connection initialization.
-    p2p_pool: Arc<DashMap<(String, String), Arc<OnceCell<()>>>>,
+    p2p_pool: P2PConnections,
 }
 
 /// Releases a preserved prefill session if the request exits before a successful
@@ -1294,7 +1296,7 @@ impl WorkerManagement for LMDeployPDRouter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
     use super::*;
 

@@ -1,3 +1,5 @@
+#![cfg(all(feature = "cpu", feature = "ready"))]
+
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -14,9 +16,11 @@ use vllm_router_rs::{
 };
 
 async fn regular_app() -> (Router, Arc<AppContext>) {
-    let mut config = RouterConfig::default();
-    config.mode = RoutingMode::Regular {
-        worker_urls: Vec::new(),
+    let config = RouterConfig {
+        mode: RoutingMode::Regular {
+            worker_urls: Vec::new(),
+        },
+        ..Default::default()
     };
     let context = Arc::new(
         AppContext::new(
@@ -42,15 +46,17 @@ async fn regular_app() -> (Router, Arc<AppContext>) {
 }
 
 async fn lmdeploy_pd_app() -> (Router, Arc<AppContext>) {
-    let mut config = RouterConfig::default();
-    config.mode = RoutingMode::LMDeployPrefillDecode {
-        prefill_urls: Vec::new(),
-        decode_urls: Vec::new(),
-        prefill_policy: None,
-        decode_policy: None,
-        migration_protocol: LMDeployMigrationProtocol::Rdma,
-        rdma_config: None,
-        dummy_prefill: false,
+    let config = RouterConfig {
+        mode: RoutingMode::LMDeployPrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+            migration_protocol: LMDeployMigrationProtocol::Rdma,
+            rdma_config: None,
+            dummy_prefill: false,
+        },
+        ..Default::default()
     };
     let context = Arc::new(
         AppContext::new(

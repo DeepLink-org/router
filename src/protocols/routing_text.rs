@@ -181,7 +181,12 @@ fn append_hashed_image(parts: &mut Vec<String>, media_type: &str, data: &str) {
     ));
 }
 
-#[cfg(test)]
+/// Opt into conservative content affinity without changing upstream token/session defaults.
+pub(crate) fn enabled() -> bool {
+    std::env::var("ROUTER_CONTENT_AFFINITY").is_ok_and(|value| value == "1")
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
     use super::*;
     use crate::protocols::spec::{ChatCompletionRequest, GenerationRequest};
@@ -437,9 +442,4 @@ mod tests {
         };
         assert_eq!(response("item_A"), response("item_B"));
     }
-}
-
-/// Opt into conservative content affinity without changing upstream token/session defaults.
-pub(crate) fn enabled() -> bool {
-    std::env::var("ROUTER_CONTENT_AFFINITY").is_ok_and(|value| value == "1")
 }

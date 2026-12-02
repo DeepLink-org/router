@@ -527,6 +527,8 @@ async fn read_bounded(
     }
     Ok(bytes)
 }
+// Preserve the existing upstream-response error representation.
+#[allow(clippy::result_large_err)]
 async fn prefill(
     client: &reqwest::Client,
     p: &ProgramTarget,

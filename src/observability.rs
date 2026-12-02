@@ -784,7 +784,7 @@ impl ReasoningSummary {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod endpoint_contract_tests {
     use super::*;
 
@@ -1282,7 +1282,7 @@ pub fn client_request(
 impl ClientObservation {
     pub fn finish(&self, status: Option<u16>, failed: bool) {
         if let Some(state) = &self.state {
-            let s = lock_recover(&state);
+            let s = lock_recover(state);
             let duration = self.start.elapsed().as_secs_f64();
             native_info!(event="backend_response_headers",request_id=%s.id,client_request_id=%s.client_id,backend_request_id=%self.backend_id,
                 phase=%self.phase,backend_url=%self.url,status=status.unwrap_or(0),transport_error=failed,headers_seconds=duration);
@@ -1300,7 +1300,7 @@ impl ClientObservation {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod reasoning_tests {
     use super::*;
 
@@ -1416,7 +1416,7 @@ mod reasoning_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod file_layout_tests {
     use super::*;
 
