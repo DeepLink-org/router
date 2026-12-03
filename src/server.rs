@@ -8,8 +8,8 @@ use crate::{
     policies::PolicyRegistry,
     protocols::{
         spec::{
-            ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
-            InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
+            ChatCompletionRequest, CompletionRequest, EmbeddingRequest, ErrorDetail, ErrorResponse,
+            GenerateRequest, InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
         },
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
@@ -20,7 +20,9 @@ use crate::{
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
 };
 use axum::{
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{
+        rejection::JsonRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -29,10 +31,10 @@ use axum::{
     Json, Router,
 };
 use reqwest::Client;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
@@ -41,7 +43,7 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     signal, spawn,
-    sync::RwLock,
+    sync::{Mutex, RwLock},
 };
 use tracing::{error, info, warn, Level};
 
@@ -56,6 +58,7 @@ pub struct AppContext {
     pub response_storage: SharedResponseStorage,
     pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
     pub api_key_validation_urls: Arc<Vec<String>>,
+    pub(crate) lmdeploy_nodes: Arc<Mutex<HashMap<String, LMDeployNodeStatus>>>,
 }
 
 impl AppContext {
@@ -104,8 +107,52 @@ impl AppContext {
             response_storage,
             api_key_cache: Arc::new(RwLock::new(HashMap::new())),
             api_key_validation_urls: Arc::new(api_key_validation_urls),
+            lmdeploy_nodes: Arc::new(Mutex::new(HashMap::new())),
         })
     }
+}
+
+const LMDEPLOY_ROLE_HYBRID: u8 = 1;
+const LMDEPLOY_ROLE_PREFILL: u8 = 2;
+const LMDEPLOY_ROLE_DECODE: u8 = 3;
+
+fn default_lmdeploy_role() -> u8 {
+    LMDEPLOY_ROLE_HYBRID
+}
+
+/// Wire-compatible with lmdeploy.serve.proxy.proxy.Status.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct LMDeployNodeStatus {
+    #[serde(default = "default_lmdeploy_role")]
+    role: u8,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    unfinished: usize,
+    #[serde(default)]
+    latency: VecDeque<f64>,
+    #[serde(default)]
+    speed: Option<i64>,
+}
+
+impl Default for LMDeployNodeStatus {
+    fn default() -> Self {
+        Self {
+            role: LMDEPLOY_ROLE_HYBRID,
+            models: Vec::new(),
+            unfinished: 0,
+            latency: VecDeque::new(),
+            speed: None,
+        }
+    }
+}
+
+/// Wire-compatible with lmdeploy.serve.proxy.proxy.Node.
+#[derive(Debug, Deserialize)]
+struct LMDeployNode {
+    url: String,
+    #[serde(default)]
+    status: Option<LMDeployNodeStatus>,
 }
 
 #[derive(Clone)]
@@ -119,6 +166,42 @@ pub struct AppState {
 // Fallback handler for unmatched routes
 async fn sink_handler() -> Response {
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// Normalize client JSON errors without changing body-read failures such as 413.
+fn openai_json_rejection(rejection: JsonRejection) -> Response {
+    match rejection {
+        JsonRejection::JsonDataError(_)
+        | JsonRejection::JsonSyntaxError(_)
+        | JsonRejection::MissingJsonContentType(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: ErrorDetail {
+                    message: rejection.body_text(),
+                    error_type: "invalid_request_error".to_string(),
+                    param: None,
+                    code: None,
+                },
+            }),
+        )
+            .into_response(),
+        _ => rejection.into_response(),
+    }
+}
+
+fn transparent_request_error(path: &str, message: String) -> Response {
+    if matches!(path, "/v1/messages" | "/v1/messages/count_tokens") {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": message},
+            })),
+        )
+            .into_response()
+    } else {
+        (StatusCode::BAD_REQUEST, message).into_response()
+    }
 }
 
 /// Transparent proxy handler for unmatched routes
@@ -139,11 +222,7 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
     let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to read request body: {}", e),
-            )
-                .into_response()
+            return transparent_request_error(&path, format!("Failed to read request body: {}", e));
         }
     };
 
@@ -154,8 +233,7 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
         match serde_json::from_slice(&body_bytes) {
             Ok(json) => json,
             Err(e) => {
-                return (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e))
-                    .into_response()
+                return transparent_request_error(&path, format!("Invalid JSON body: {}", e));
             }
         }
     };
@@ -266,12 +344,29 @@ async fn inference_generate(
 async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<ChatCompletionRequest>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return openai_json_rejection(rejection),
+    };
+
+    let body = crate::protocols::lmdeploy::inbound(
+        body,
+        state.context.router_config.is_lmdeploy_backend(),
+    );
+    let body: ChatCompletionRequest =
+        match serde_json::from_value(body) {
+            Ok(body) => body,
+            Err(error) => return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"type":"invalid_request_error","message":error.to_string()}})),
+            )
+                .into_response(),
+        };
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
-
     state.router.route_chat(Some(&headers), &body, None).await
 }
 
@@ -335,12 +430,14 @@ where
                         || value.suffix().is_some_and(|suffix| suffix == "json"))
             });
         if !json_content_type {
-            return Err(axum::extract::rejection::MissingJsonContentType::default().into_response());
+            return Err(openai_json_rejection(
+                axum::extract::rejection::MissingJsonContentType::default().into(),
+            ));
         }
         let raw = axum::body::Bytes::from_request(request, state)
             .await
             .map_err(IntoResponse::into_response)?;
-        let Json(value) = Json::<T>::from_bytes(&raw).map_err(IntoResponse::into_response)?;
+        let Json(value) = Json::<T>::from_bytes(&raw).map_err(openai_json_rejection)?;
         Ok(Self { value, raw })
     }
 }
@@ -375,8 +472,12 @@ async fn v1_rerank(
 async fn v1_responses(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return openai_json_rejection(rejection),
+    };
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
@@ -537,6 +638,203 @@ async fn authorize_request(
     } else {
         Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
     }
+}
+
+fn validate_lmdeploy_role_for_router(state: &AppState, role: u8) -> Result<(), String> {
+    if state
+        .router
+        .as_any()
+        .is::<crate::routers::http::lmdeploy_pd_router::LMDeployPDRouter>()
+    {
+        return match role {
+            LMDEPLOY_ROLE_PREFILL | LMDEPLOY_ROLE_DECODE => Ok(()),
+            LMDEPLOY_ROLE_HYBRID => Err(
+                "LMDeploy PD mode accepts only Prefill (2) or Decode (3) registrations".to_string(),
+            ),
+            _ => Err(format!(
+                "Invalid LMDeploy engine role {role}; expected Hybrid=1, Prefill=2, or Decode=3"
+            )),
+        };
+    }
+
+    if state
+        .router
+        .as_any()
+        .is::<crate::routers::http::router::Router>()
+    {
+        return match role {
+            LMDEPLOY_ROLE_HYBRID => Ok(()),
+            LMDEPLOY_ROLE_PREFILL | LMDEPLOY_ROLE_DECODE => {
+                Err("Regular mode accepts only Hybrid (1) LMDeploy registrations".to_string())
+            }
+            _ => Err(format!(
+                "Invalid LMDeploy engine role {role}; expected Hybrid=1, Prefill=2, or Decode=3"
+            )),
+        };
+    }
+
+    Err("LMDeploy node registration is supported only in regular or LMDeploy PD mode".to_string())
+}
+
+fn registered_lmdeploy_role(state: &AppState, node_url: &str) -> Option<u8> {
+    let dp_prefix = format!("{}@", node_url);
+    state
+        .context
+        .worker_registry
+        .get_all()
+        .into_iter()
+        .find(|worker| worker.url() == node_url || worker.url().starts_with(&dp_prefix))
+        .map(|worker| match worker.worker_type() {
+            WorkerType::Regular => LMDEPLOY_ROLE_HYBRID,
+            WorkerType::Prefill { .. } => LMDEPLOY_ROLE_PREFILL,
+            WorkerType::Decode => LMDEPLOY_ROLE_DECODE,
+        })
+}
+
+fn register_lmdeploy_worker_unchecked(
+    state: &AppState,
+    node_url: &str,
+    role: u8,
+) -> Result<(), String> {
+    validate_lmdeploy_role_for_router(state, role)?;
+
+    if let Some(router) = state
+        .router
+        .as_any()
+        .downcast_ref::<crate::routers::http::lmdeploy_pd_router::LMDeployPDRouter>(
+    ) {
+        return match role {
+            LMDEPLOY_ROLE_PREFILL => router
+                .register_prefill_server_unchecked(node_url.to_string())
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            LMDEPLOY_ROLE_DECODE => router
+                .register_decode_server_unchecked(node_url.to_string())
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            _ => unreachable!("role was validated above"),
+        };
+    }
+
+    let router = state
+        .router
+        .as_any()
+        .downcast_ref::<crate::routers::http::router::Router>()
+        .expect("regular router type was validated above");
+    router.register_worker_unchecked(node_url).map(|_| ())
+}
+
+async fn remove_lmdeploy_worker(state: &AppState, node_url: &str, role: u8) -> Result<(), String> {
+    validate_lmdeploy_role_for_router(state, role)?;
+
+    if let Some(router) = state
+        .router
+        .as_any()
+        .downcast_ref::<crate::routers::http::lmdeploy_pd_router::LMDeployPDRouter>(
+    ) {
+        return match role {
+            LMDEPLOY_ROLE_PREFILL => router
+                .remove_prefill_server(node_url)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            LMDEPLOY_ROLE_DECODE => router
+                .remove_decode_server(node_url)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            _ => unreachable!("role was validated above"),
+        };
+    }
+
+    let router = state
+        .router
+        .as_any()
+        .downcast_ref::<crate::routers::http::router::Router>()
+        .expect("regular router type was validated above");
+    router.remove_worker(node_url);
+    Ok(())
+}
+
+/// LMDeploy-compatible dynamic registration endpoint. This endpoint is
+/// intentionally unauthenticated: `lmdeploy serve api_server --proxy-url`
+/// does not send an Authorization header.
+async fn add_lmdeploy_node(
+    State(state): State<Arc<AppState>>,
+    Json(node): Json<LMDeployNode>,
+) -> Response {
+    if node.url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json("Failed to add, please check the input url."),
+        )
+            .into_response();
+    }
+
+    let status = node.status.unwrap_or_default();
+    if let Err(error) = validate_lmdeploy_role_for_router(&state, status.role) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+
+    // Serialize registration/removal for a URL. This also makes repeated
+    // startup registration idempotent instead of surfacing WorkerAlreadyExists.
+    let mut nodes = state.context.lmdeploy_nodes.lock().await;
+    let current_role = registered_lmdeploy_role(&state, &node.url);
+
+    if let Some(old_role) = current_role {
+        if old_role != status.role {
+            if let Err(error) = remove_lmdeploy_worker(&state, &node.url, old_role).await {
+                return (StatusCode::BAD_REQUEST, error).into_response();
+            }
+            if let Err(error) = register_lmdeploy_worker_unchecked(&state, &node.url, status.role) {
+                let rollback = register_lmdeploy_worker_unchecked(&state, &node.url, old_role);
+                let message = match rollback {
+                    Ok(()) => error,
+                    Err(rollback_error) => {
+                        format!("{error}; failed to restore previous role: {rollback_error}")
+                    }
+                };
+                return (StatusCode::BAD_REQUEST, message).into_response();
+            }
+        }
+    } else if let Err(error) = register_lmdeploy_worker_unchecked(&state, &node.url, status.role) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+
+    info!(
+        "LMDeploy node registered: url={}, role={}, models={:?}",
+        node.url, status.role, status.models
+    );
+    nodes.insert(node.url, status);
+    Json("Added successfully").into_response()
+}
+
+async fn remove_lmdeploy_node(
+    State(state): State<Arc<AppState>>,
+    Json(node): Json<LMDeployNode>,
+) -> Response {
+    let mut nodes = state.context.lmdeploy_nodes.lock().await;
+    let role = registered_lmdeploy_role(&state, &node.url)
+        .or_else(|| nodes.get(&node.url).map(|status| status.role))
+        .or_else(|| node.status.map(|status| status.role));
+
+    if let Some(role) = role {
+        // Native LMDeploy treats removal as idempotent. A missing worker can
+        // race with health-based/manual removal, so it is still a success.
+        if let Err(error) = remove_lmdeploy_worker(&state, &node.url, role).await {
+            if registered_lmdeploy_role(&state, &node.url).is_some() {
+                return (StatusCode::BAD_REQUEST, error).into_response();
+            }
+        }
+    }
+
+    nodes.remove(&node.url);
+    info!("LMDeploy node removed: url={}", node.url);
+    Json("Deleted successfully").into_response()
+}
+
+async fn lmdeploy_node_status(State(state): State<Arc<AppState>>) -> Response {
+    Json(state.context.lmdeploy_nodes.lock().await.clone()).into_response()
 }
 
 async fn add_worker(
@@ -918,7 +1216,7 @@ pub fn build_app_with_wasm_middleware(
         middleware::concurrency_limit_middleware,
     ));
 
-    let public_routes = Router::new()
+    let mut public_routes = Router::new()
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
@@ -926,6 +1224,15 @@ pub fn build_app_with_wasm_middleware(
         .route("/v1/models", get(v1_models))
         .route("/get_model_info", get(get_model_info))
         .route("/get_server_info", get(get_server_info));
+
+    // Native LMDeploy registration does not send an Authorization header.
+    // Expose this compatibility API only when that backend was selected.
+    if app_state.context.router_config.is_lmdeploy_backend() {
+        public_routes = public_routes
+            .route("/nodes/status", get(lmdeploy_node_status))
+            .route("/nodes/add", post(add_lmdeploy_node))
+            .route("/nodes/remove", post(remove_lmdeploy_node));
+    }
 
     let admin_routes = Router::new()
         .route("/add_worker", post(add_worker))
@@ -955,6 +1262,14 @@ pub fn build_app_with_wasm_middleware(
             max_payload_size,
         ));
 
+    // Register fallback before shared observation/trace layers: /v1/messages
+    // reaches the transparent proxy and must share the same request lifecycle.
+    let base_app = if enable_transparent_proxy {
+        base_app.fallback(transparent_proxy_handler)
+    } else {
+        base_app.fallback(sink_handler)
+    };
+
     let base_app = if enable_request_tracing {
         base_app.layer(middleware::create_logging_layer())
     } else {
@@ -962,17 +1277,13 @@ pub fn build_app_with_wasm_middleware(
     };
 
     let base_app = base_app
+        .layer(axum::middleware::from_fn(
+            crate::observability::request_middleware,
+        ))
         .layer(middleware::RequestIdLayer::new(request_id_headers))
         .layer(create_cors_layer(cors_allowed_origins));
 
-    // Choose fallback based on transparent proxy mode
-    if enable_transparent_proxy {
-        base_app
-            .fallback(transparent_proxy_handler)
-            .with_state(app_state)
-    } else {
-        base_app.fallback(sink_handler).with_state(app_state)
-    }
+    base_app.with_state(app_state)
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -1354,7 +1665,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn completion_extractor_matches_locked_axum_json() {
+    async fn completion_extractor_preserves_raw_json_and_normalizes_validation_errors() {
         use axum::body::{to_bytes, Body, Bytes};
 
         async fn assert_parity(content_type: Option<http::HeaderValue>, raw: &'static str) {
@@ -1379,7 +1690,7 @@ mod tests {
                     assert_eq!(actual.raw, Bytes::copy_from_slice(raw.as_bytes()));
                 }
                 (Err(actual), Err(expected)) => {
-                    let expected = expected.into_response();
+                    let expected = openai_json_rejection(expected);
                     assert_eq!(
                         actual.status(),
                         expected.status(),
@@ -1529,7 +1840,7 @@ mod tests {
             (r#"{"prompt":"#, StatusCode::BAD_REQUEST, false),
             (
                 r#"{"prompt":[1],"prompt":[2]}"#,
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::BAD_REQUEST,
                 false,
             ),
         ] {
@@ -1571,7 +1882,7 @@ mod tests {
             .await
             .expect("invalid header must not wait for an unfinished body")
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(polls.load(Ordering::Relaxed), 0);
         for (body, status) in [
             (Body::from(" ".repeat(129)), StatusCode::PAYLOAD_TOO_LARGE),

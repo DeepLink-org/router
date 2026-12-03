@@ -11,6 +11,7 @@ use tracing::debug;
 
 /// HTTP header names to check for session ID (case-insensitive, checked in order)
 pub(crate) const SESSION_HEADER_NAMES: &[&str] = &[
+    "x-session-affinity",
     "x-session-id",
     "x-user-id",
     "x-tenant-id",
@@ -22,7 +23,7 @@ pub(crate) const SESSION_HEADER_NAMES: &[&str] = &[
 /// Extract hash key with priority: HTTP headers > body fields > request content hash
 ///
 /// Priority order:
-/// 1. HTTP Headers: x-session-id, x-user-id, x-tenant-id, x-correlation-id, x-request-id, x-trace-id
+/// 1. HTTP Headers: x-session-affinity, x-session-id, x-user-id, x-tenant-id, x-correlation-id, x-request-id, x-trace-id
 /// 2. Body: session_params.session_id (nested)
 /// 3. Body: user field (OpenAI format)
 /// 4. Body: session_id (legacy)
@@ -77,6 +78,14 @@ pub(crate) fn extract_session_id(
     request_text: Option<&str>,
     headers: Option<&RequestHeaders>,
 ) -> Option<String> {
+    extract_session_id_for_backend(request_text, headers, false)
+}
+
+pub(crate) fn extract_session_id_for_backend(
+    request_text: Option<&str>,
+    headers: Option<&RequestHeaders>,
+    lmdeploy: bool,
+) -> Option<String> {
     if let Some(hdrs) = headers {
         for header_name in SESSION_HEADER_NAMES {
             if let Some(value) = hdrs.get(*header_name) {
@@ -95,6 +104,11 @@ pub(crate) fn extract_session_id(
         .as_ref()
         .and_then(|params| params.get("session_id"));
     session_id_value(nested)
+        .or_else(|| {
+            lmdeploy
+                .then(|| session_id_value(fields.metadata.as_ref().and_then(|m| m.get("user_id"))))
+                .flatten()
+        })
         .or_else(|| session_id_value(fields.user.as_ref()))
         .or_else(|| session_id_value(fields.session_id.as_ref()))
         .or_else(|| session_id_value(fields.user_id.as_ref()))
@@ -103,6 +117,7 @@ pub(crate) fn extract_session_id(
 /// Top-level request body fields that can carry a session id.
 #[derive(Deserialize)]
 struct SessionIdFields {
+    metadata: Option<Value>,
     session_params: Option<Value>,
     user: Option<Value>,
     session_id: Option<Value>,
@@ -421,6 +436,16 @@ mod tests {
         // x-session-id has higher priority than x-request-id
         let key = extract_hash_key_from_headers(&headers).unwrap();
         assert_eq!(key, "header:x-session-id:sess-1");
+    }
+
+    #[test]
+    fn test_header_extraction_session_affinity_priority() {
+        let mut headers = HashMap::new();
+        headers.insert("x-session-affinity".to_string(), "affinity-1".to_string());
+        headers.insert("x-session-id".to_string(), "sess-1".to_string());
+
+        let key = extract_hash_key_from_headers(&headers).unwrap();
+        assert_eq!(key, "header:x-session-affinity:affinity-1");
     }
 
     #[test]

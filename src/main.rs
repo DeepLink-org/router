@@ -2,8 +2,9 @@ use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
-    HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PdKvEventSources, PolicyConfig,
-    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    HealthCheckConfig, HistoryBackend, KvConnector, LMDeployMigrationProtocol, LMDeployRdmaConfig,
+    LMDeployRdmaLinkType, MetricsConfig, PdKvEventSources, PolicyConfig, ProgramSchedulingConfig,
+    RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
@@ -55,6 +56,8 @@ fn split_prefill_args_from_others(
 pub enum Backend {
     #[value(name = "vllm")]
     Vllm,
+    #[value(name = "lmdeploy")]
+    Lmdeploy,
     #[value(name = "trtllm")]
     Trtllm,
     #[value(name = "openai")]
@@ -63,10 +66,29 @@ pub enum Backend {
     Anthropic,
 }
 
+impl Default for Backend {
+    fn default() -> Self {
+        if std::env::args()
+            .next()
+            .and_then(|s| {
+                std::path::Path::new(&s)
+                    .file_name()
+                    .map(|v| v.to_string_lossy().into_owned())
+            })
+            .is_some_and(|s| s == "lmdeploy-router")
+        {
+            Self::Lmdeploy
+        } else {
+            Self::Vllm
+        }
+    }
+}
+
 impl std::fmt::Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Backend::Vllm => "vllm",
+            Backend::Lmdeploy => "lmdeploy",
             Backend::Trtllm => "trtllm",
             Backend::Openai => "openai",
             Backend::Anthropic => "anthropic",
@@ -76,7 +98,7 @@ impl std::fmt::Display for Backend {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "vllm-router")]
+#[command(name = env!("CARGO_BIN_NAME"))]
 #[command(version)]
 #[command(about = "VLLM Router - High-performance request distribution across worker nodes")]
 #[command(long_about = r#"
@@ -94,8 +116,8 @@ Examples:
   vllm-router --worker-urls grpc://worker1:50051
 
   # vLLM PD mode with pure service discovery (workers register themselves)
-  vllm-router --vllm-pd-disaggregation \
-    --vllm-discovery-address 0.0.0.0:30001 \
+  vllm-router --backend vllm --pd-disaggregation \
+    --discovery-address 0.0.0.0:30001 \
     --policy consistent_hash
 
   # Note: In vLLM mode, prefill/decode workers automatically register their
@@ -133,13 +155,17 @@ struct CliArgs {
     #[arg(long)]
     program_scheduling_config_json: Option<String>,
 
-    /// Enable vLLM PD (Prefill-Decode) disaggregated mode with vLLM-specific two-stage processing
+    /// Enable P/D using the protocol selected by --backend
     #[arg(long, default_value_t = false)]
+    pd_disaggregation: bool,
+
+    /// Legacy vLLM P/D selector; implies --backend vllm when omitted
+    #[arg(long, hide = true, default_value_t = false)]
     vllm_pd_disaggregation: bool,
 
     /// ZMQ service discovery address for vLLM P2P NCCL coordination (e.g., "0.0.0.0:30001")
-    /// Required for --vllm-pd-disaggregation mode. Workers register their HTTP and ZMQ addresses here.
-    #[arg(long)]
+    /// vLLM only; optional when static prefill/decode URLs are supplied.
+    #[arg(long = "discovery-address", alias = "vllm-discovery-address")]
     vllm_discovery_address: Option<String>,
 
     /// Decode server URL (can be specified multiple times)
@@ -252,11 +278,13 @@ struct CliArgs {
     #[arg(long, num_args = 0..)]
     api_key_validation_urls: Vec<String>,
 
-    /// Backend to route requests to (vllm, trtllm, openai, anthropic)
-    #[arg(long, value_enum, default_value_t = Backend::Vllm, alias = "runtime")]
-    backend: Backend,
+    /// Backend (defaults to lmdeploy for lmdeploy-router, otherwise vllm)
+    #[arg(long, value_enum, alias = "runtime")]
+    backend: Option<Backend>,
+    #[arg(long, value_parser = ["sessions", "requests"])]
+    sticky_load_metric: Option<String>,
 
-    /// Directory to store log files
+    /// Native framework log directory, independent of OBSERVABILITY_LOG_DIR
     #[arg(long)]
     log_dir: Option<String>,
 
@@ -421,6 +449,42 @@ struct CliArgs {
     /// KV connector type for PD disaggregation (nixl or mooncake)
     #[arg(long, value_enum, default_value_t = KvConnector::Nixl)]
     kv_connector: KvConnector,
+
+    /// Enable lmdeploy PD disaggregation mode
+    #[arg(
+        long = "lmdeploy-pd-disaggregation",
+        hide = true,
+        default_value_t = false
+    )]
+    lmdeploy_pd_disaggregation: bool,
+
+    /// LMDeploy P/D migration protocol (defaults to rdma)
+    #[arg(
+        long = "migration-protocol",
+        alias = "lmdeploy-migration-protocol",
+        value_enum
+    )]
+    lmdeploy_migration_protocol: Option<LMDeployMigrationProtocol>,
+
+    /// LMDeploy P/D RDMA link type (defaults to roce)
+    #[arg(long = "rdma-link-type", alias = "lmdeploy-rdma-link-type", value_enum)]
+    lmdeploy_rdma_link_type: Option<LMDeployRdmaLinkType>,
+
+    /// Disable GPU Direct RDMA for lmdeploy PD
+    #[arg(
+        long = "disable-gdr",
+        alias = "lmdeploy-disable-gdr",
+        default_value_t = false
+    )]
+    lmdeploy_disable_gdr: bool,
+
+    /// Use dummy prefill for lmdeploy PD
+    #[arg(
+        long = "dummy-prefill",
+        alias = "lmdeploy-dummy-prefill",
+        default_value_t = false
+    )]
+    lmdeploy_dummy_prefill: bool,
 }
 
 impl CliArgs {
@@ -435,6 +499,60 @@ impl CliArgs {
             }
         }
         map
+    }
+
+    fn effective_backend(&self) -> Backend {
+        self.backend.unwrap_or_else(|| {
+            if self.lmdeploy_pd_disaggregation {
+                Backend::Lmdeploy
+            } else if self.vllm_pd_disaggregation {
+                Backend::Vllm
+            } else {
+                Backend::default()
+            }
+        })
+    }
+
+    fn pd_enabled(&self) -> bool {
+        self.pd_disaggregation || self.vllm_pd_disaggregation || self.lmdeploy_pd_disaggregation
+    }
+
+    fn vllm_pd_mode(&self) -> bool {
+        self.pd_enabled() && self.effective_backend() == Backend::Vllm
+    }
+
+    fn lmdeploy_pd_mode(&self) -> bool {
+        self.pd_enabled() && self.effective_backend() == Backend::Lmdeploy
+    }
+
+    fn validate_backend_options(&self) -> ConfigResult<()> {
+        let backend = self.effective_backend();
+        let reason = if self.vllm_pd_disaggregation && self.lmdeploy_pd_disaggregation {
+            Some("legacy P/D selectors are mutually exclusive")
+        } else if self.vllm_pd_disaggregation && backend != Backend::Vllm {
+            Some("--vllm-pd-disaggregation conflicts with --backend")
+        } else if self.lmdeploy_pd_disaggregation && backend != Backend::Lmdeploy {
+            Some("--lmdeploy-pd-disaggregation conflicts with --backend")
+        } else if self.pd_enabled() && !matches!(backend, Backend::Vllm | Backend::Lmdeploy) {
+            Some("--pd-disaggregation requires --backend vllm or lmdeploy")
+        } else if backend != Backend::Lmdeploy
+            && (self.lmdeploy_migration_protocol.is_some()
+                || self.lmdeploy_rdma_link_type.is_some()
+                || self.lmdeploy_disable_gdr
+                || self.lmdeploy_dummy_prefill)
+        {
+            Some("migration-protocol, rdma-link-type, disable-gdr and dummy-prefill require --backend lmdeploy")
+        } else if backend != Backend::Vllm && self.vllm_discovery_address.is_some() {
+            Some("--discovery-address requires --backend vllm")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(ConfigError::ValidationFailed {
+                reason: reason.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Convert policy string to PolicyConfig
@@ -462,7 +580,21 @@ impl CliArgs {
             "consistent_hash" => PolicyConfig::ConsistentHash {
                 virtual_nodes: 160, // Default value
             },
-            "sticky_least_loaded" => PolicyConfig::StickyLeastLoaded,
+            "sticky_least_loaded" => {
+                let requests = self
+                    .sticky_load_metric
+                    .as_deref()
+                    .map(|v| v == "requests")
+                    .unwrap_or(
+                        matches!(self.effective_backend(), Backend::Lmdeploy)
+                            || self.lmdeploy_pd_mode(),
+                    );
+                if requests {
+                    PolicyConfig::StickyLeastLoadedRequests
+                } else {
+                    PolicyConfig::StickyLeastLoaded
+                }
+            }
             "rendezvous_hash" => PolicyConfig::RendezvousHash,
             _ => PolicyConfig::RoundRobin, // Fallback
         }
@@ -483,18 +615,20 @@ impl CliArgs {
             self.kv_event_block_size,
             self.kv_event_model.as_deref(),
         )?;
+        self.validate_backend_options()?;
+
         // Determine routing mode
         let mode = if self.enable_igw {
             // IGW mode - routing mode is not used in IGW, but we need to provide a placeholder
             RoutingMode::Regular {
                 worker_urls: vec![],
             }
-        } else if matches!(self.backend, Backend::Openai) {
+        } else if matches!(self.effective_backend(), Backend::Openai) {
             // OpenAI backend mode - use worker_urls as base(s)
             RoutingMode::OpenAI {
                 worker_urls: self.worker_urls.clone(),
             }
-        } else if self.vllm_pd_disaggregation {
+        } else if self.vllm_pd_mode() {
             // Use decode URLs from CLI arguments (already parsed by clap)
             let decode_urls = &self.decode;
 
@@ -509,7 +643,7 @@ impl CliArgs {
 
             if !use_static_urls && !use_vllm_discovery && !use_k8s_discovery {
                 return Err(ConfigError::ValidationFailed {
-                    reason: "vLLM PD disaggregation mode requires one of: --vllm-discovery-address, --prefill/--decode URLs, or --service-discovery with --prefill-selector/--decode-selector".to_string(),
+                    reason: "vLLM PD disaggregation mode requires one of: --discovery-address, --prefill/--decode URLs, or --service-discovery with --prefill-selector/--decode-selector".to_string(),
                 });
             }
 
@@ -548,14 +682,53 @@ impl CliArgs {
                 decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
                 discovery_address: self.vllm_discovery_address.clone(),
             }
+        } else if self.lmdeploy_pd_mode() {
+            // LMDeploy PD disaggregation mode
+            // Reuse --prefill and --decode flags (same as vLLM PD mode).
+            let prefill_str_urls: Vec<String> =
+                prefill_urls.iter().map(|(u, _)| u.clone()).collect();
+            let decode_str_urls = self.decode.clone();
+
+            eprintln!("ℹ️  INFO: Using LMDeploy PD disaggregation mode.");
+            eprintln!("   Prefill URLs: {:?}", prefill_str_urls);
+            eprintln!("   Decode URLs: {:?}", decode_str_urls);
+            eprintln!(
+                "   Migration protocol: {:?}",
+                self.lmdeploy_migration_protocol.unwrap_or_default()
+            );
+            if self.lmdeploy_migration_protocol.unwrap_or_default()
+                == LMDeployMigrationProtocol::Rdma
+            {
+                eprintln!(
+                    "   RDMA link type: {:?}",
+                    self.lmdeploy_rdma_link_type.unwrap_or_default()
+                );
+                eprintln!("   GPU Direct RDMA: {}", !self.lmdeploy_disable_gdr);
+            }
+            eprintln!("   Dummy prefill: {}", self.lmdeploy_dummy_prefill);
+
+            let rdma_config = if self.lmdeploy_migration_protocol.unwrap_or_default()
+                == LMDeployMigrationProtocol::Rdma
+            {
+                Some(LMDeployRdmaConfig {
+                    with_gdr: !self.lmdeploy_disable_gdr,
+                    link_type: self.lmdeploy_rdma_link_type.unwrap_or_default(),
+                })
+            } else {
+                None
+            };
+
+            RoutingMode::LMDeployPrefillDecode {
+                prefill_urls: prefill_str_urls,
+                decode_urls: decode_str_urls,
+                prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
+                decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
+                migration_protocol: self.lmdeploy_migration_protocol.unwrap_or_default(),
+                rdma_config,
+                dummy_prefill: self.lmdeploy_dummy_prefill,
+            }
         } else {
             // Regular mode
-            if !self.service_discovery && self.worker_urls.is_empty() {
-                return Err(ConfigError::ValidationFailed {
-                    reason: "Regular mode requires --worker-urls when not using service discovery"
-                        .to_string(),
-                });
-            }
             RoutingMode::Regular {
                 worker_urls: self.worker_urls.clone(),
             }
@@ -679,6 +852,8 @@ impl CliArgs {
             },
             enable_igw: self.enable_igw,
             rate_limit_tokens_per_second: None,
+            lmdeploy_backend: self.lmdeploy_pd_mode()
+                || matches!(self.effective_backend(), Backend::Lmdeploy),
             history_backend: match self.history_backend.as_str() {
                 "none" => HistoryBackend::None,
                 _ => HistoryBackend::Memory,
@@ -700,8 +875,8 @@ impl CliArgs {
                 check_interval: std::time::Duration::from_secs(60),
                 port: self.service_discovery_port,
                 namespace: self.service_discovery_namespace.clone(),
-                // HTTP service discovery only supports the vLLM PD router.
-                pd_mode: self.vllm_pd_disaggregation,
+                // HTTP service discovery supports both PD router implementations.
+                pd_mode: self.pd_enabled(),
                 prefill_selector: Self::parse_selector(&self.prefill_selector),
                 decode_selector: Self::parse_selector(&self.decode_selector),
                 bootstrap_port_annotation: "vllm.ai/bootstrap-port".to_string(),
@@ -762,46 +937,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("DEBUG: Prefill URLs parsed: {:?}", prefill_urls);
     // Parse CLI arguments with clap using filtered args
     println!("DEBUG: Parsing CLI arguments with clap");
-    println!("DEBUG: Filtered args: {:?}", filtered_args);
     let cli_args = CliArgs::parse_from(filtered_args);
     println!("DEBUG: CLI args parsed successfully");
-    println!(
-        "DEBUG: vllm_pd_disaggregation: {}",
-        cli_args.vllm_pd_disaggregation
-    );
+    println!("DEBUG: vllm_pd_disaggregation: {}", cli_args.vllm_pd_mode());
 
     // Print startup info
     println!("VLLM Router starting...");
     println!("Host: {}:{}", cli_args.host, cli_args.port);
     let mode_str = if cli_args.enable_igw {
         "IGW (Inference Gateway)".to_string()
-    } else if matches!(cli_args.backend, Backend::Openai) {
+    } else if matches!(cli_args.effective_backend(), Backend::Openai) {
         "OpenAI Backend".to_string()
-    } else if cli_args.vllm_pd_disaggregation {
+    } else if cli_args.vllm_pd_mode() {
         "vLLM PD Disaggregated".to_string()
+    } else if cli_args.lmdeploy_pd_mode() {
+        "LMDeploy PD Disaggregated".to_string()
     } else {
-        format!("Regular ({})", cli_args.backend)
+        format!("Regular ({})", cli_args.effective_backend())
     };
     println!("Mode: {}", mode_str);
 
     // Warn for runtimes that are parsed but not yet implemented
-    match cli_args.backend {
+    match cli_args.effective_backend() {
         Backend::Trtllm | Backend::Anthropic => {
             println!(
                 "WARNING: runtime '{}' not implemented yet; falling back to regular routing. \
 Provide --worker-urls or PD flags as usual.",
-                cli_args.backend
+                cli_args.effective_backend()
             );
         }
-        Backend::Vllm | Backend::Openai => {}
+        Backend::Vllm | Backend::Lmdeploy | Backend::Openai => {}
     }
 
     if !cli_args.enable_igw {
         println!("Policy: {}", cli_args.policy);
 
-        if cli_args.vllm_pd_disaggregation && !prefill_urls.is_empty() {
+        if cli_args.vllm_pd_mode() && !prefill_urls.is_empty() {
             println!("Prefill nodes: {:?}", prefill_urls);
             println!("Decode nodes: {:?}", cli_args.decode);
+        } else if cli_args.lmdeploy_pd_mode() {
+            println!("LMDeploy Prefill nodes: {:?}", prefill_urls);
+            println!("LMDeploy Decode nodes: {:?}", cli_args.decode);
         }
     }
 
@@ -850,6 +1026,155 @@ Provide --worker-urls or PD flags as usual.",
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
     use super::*;
+
+    fn config_for(arguments: &[&str]) -> ConfigResult<RouterConfig> {
+        let args =
+            CliArgs::try_parse_from(["vllm-router"].into_iter().chain(arguments.iter().copied()))
+                .unwrap();
+        args.to_router_config(vec![("http://prefill:8000".into(), None)])
+    }
+
+    #[test]
+    fn shared_pd_flag_preserves_both_legacy_protocols() {
+        for (backend, legacy) in [
+            ("vllm", "--vllm-pd-disaggregation"),
+            ("lmdeploy", "--lmdeploy-pd-disaggregation"),
+        ] {
+            let canonical = config_for(&[
+                "--backend",
+                backend,
+                "--pd-disaggregation",
+                "--decode",
+                "http://decode:8000",
+            ])
+            .unwrap();
+            let old = config_for(&[legacy, "--decode", "http://decode:8000"]).unwrap();
+            assert_eq!(
+                serde_json::to_value(&canonical).unwrap(),
+                serde_json::to_value(&old).unwrap()
+            );
+            assert_eq!(canonical.is_lmdeploy_backend(), backend == "lmdeploy");
+        }
+    }
+
+    #[test]
+    fn shared_transport_names_preserve_legacy_configuration() {
+        for protocol in ["rdma", "nvlink"] {
+            let canonical = config_for(&[
+                "--backend",
+                "lmdeploy",
+                "--pd-disaggregation",
+                "--migration-protocol",
+                protocol,
+                "--rdma-link-type",
+                "ib",
+                "--disable-gdr",
+                "--dummy-prefill",
+            ])
+            .unwrap();
+            let old = config_for(&[
+                "--lmdeploy-pd-disaggregation",
+                "--lmdeploy-migration-protocol",
+                protocol,
+                "--lmdeploy-rdma-link-type",
+                "ib",
+                "--lmdeploy-disable-gdr",
+                "--lmdeploy-dummy-prefill",
+            ])
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&canonical).unwrap(),
+                serde_json::to_value(old).unwrap()
+            );
+            if let RoutingMode::LMDeployPrefillDecode { rdma_config, .. } = canonical.mode {
+                if protocol == "rdma" {
+                    let rdma = rdma_config.unwrap();
+                    assert_eq!(rdma.link_type, LMDeployRdmaLinkType::Ib);
+                    assert!(!rdma.with_gdr);
+                } else {
+                    assert!(rdma_config.is_none());
+                }
+            } else {
+                panic!("expected LMDeploy P/D mode");
+            }
+        }
+        let canonical = config_for(&[
+            "--backend",
+            "vllm",
+            "--pd-disaggregation",
+            "--discovery-address",
+            "127.0.0.1:30001",
+        ])
+        .unwrap();
+        let old = config_for(&[
+            "--vllm-pd-disaggregation",
+            "--vllm-discovery-address",
+            "127.0.0.1:30001",
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(canonical).unwrap(),
+            serde_json::to_value(old).unwrap()
+        );
+    }
+
+    #[test]
+    fn shared_flags_reject_backend_conflicts() {
+        for arguments in [
+            vec!["--backend", "lmdeploy", "--vllm-pd-disaggregation"],
+            vec!["--backend", "vllm", "--lmdeploy-pd-disaggregation"],
+            vec!["--vllm-pd-disaggregation", "--lmdeploy-pd-disaggregation"],
+            vec!["--backend", "openai", "--pd-disaggregation"],
+            vec!["--backend", "vllm", "--migration-protocol", "rdma"],
+            vec!["--backend", "vllm", "--rdma-link-type", "roce"],
+            vec!["--backend", "vllm", "--disable-gdr"],
+            vec!["--backend", "vllm", "--dummy-prefill"],
+            vec![
+                "--backend",
+                "lmdeploy",
+                "--discovery-address",
+                "127.0.0.1:30001",
+            ],
+        ] {
+            assert!(config_for(&arguments).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn backend_retains_sticky_defaults_and_discovery_mode() {
+        for (backend, requests) in [("vllm", false), ("lmdeploy", true)] {
+            let args = CliArgs::try_parse_from([
+                "vllm-router",
+                "--backend",
+                backend,
+                "--policy",
+                "sticky_least_loaded",
+            ])
+            .unwrap();
+            assert_eq!(
+                matches!(
+                    args.parse_policy(&args.policy),
+                    PolicyConfig::StickyLeastLoadedRequests
+                ),
+                requests
+            );
+            let args = CliArgs::try_parse_from([
+                "vllm-router",
+                "--backend",
+                backend,
+                "--pd-disaggregation",
+                "--service-discovery",
+            ])
+            .unwrap();
+            let cfg = RouterConfig::default();
+            assert!(
+                args.to_server_config(cfg)
+                    .service_discovery_config
+                    .unwrap()
+                    .pd_mode
+            );
+        }
+    }
 
     #[test]
     fn parses_pd_kv_aware_with_affinity_ttl() {

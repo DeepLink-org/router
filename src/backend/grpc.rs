@@ -265,6 +265,8 @@ impl GrpcEngineBackend {
 
     /// P/D prefill leg as unary `Generate`. Returns the engine's
     /// `FinishInfo.kv_transfer_params`, which the decode leg consumes.
+    // Keep the existing HTTP response error boundary without changing the public API.
+    #[allow(clippy::result_large_err)]
     pub(crate) async fn prefill_prepared(
         &self,
         worker_url: &str,

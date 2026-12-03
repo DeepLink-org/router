@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import argparse
 import logging
 import sys
-from typing import List, Optional
+from typing import List, Optional, Type, Union
 
 import setproctitle
 from vllm_router.mini_lb import MiniLoadBalancer
@@ -10,7 +12,9 @@ from vllm_router.router_args import RouterArgs
 logger = logging.getLogger("router")
 
 try:
-    from vllm_router.router import Router
+    from vllm_router.router import Router as RouterType
+
+    Router: Optional[Type[RouterType]] = RouterType
 except ImportError:
     Router = None
     logger.warning(
@@ -18,7 +22,7 @@ except ImportError:
     )
 
 
-def launch_router(args: argparse.Namespace) -> Optional[Router]:
+def launch_router(args: Union[argparse.Namespace, RouterArgs]) -> Optional[RouterType]:
     """
     Launch the VLLM router with the configuration from parsed arguments.
 
@@ -46,6 +50,7 @@ def launch_router(args: argparse.Namespace) -> Optional[Router]:
             router_args._validate_router_args()
             router = Router.from_args(router_args)
             router.start()
+        return None
 
     except Exception as e:
         logger.error(f"Error starting router: {e}")
@@ -74,20 +79,20 @@ Examples:
   vllm-router --worker-urls http://worker1:8000 http://worker2:8000
 
   # PD disaggregated mode with same policy for both
-  vllm-router --vllm-pd-disaggregation \\
+  vllm-router --backend vllm --pd-disaggregation \\
     --prefill http://prefill1:8000 9000 --prefill http://prefill2:8000 \\
     --decode http://decode1:8001 --decode http://decode2:8001 \\
     --policy cache_aware
 
   # PD mode with optional bootstrap ports
-  vllm-router --vllm-pd-disaggregation \\
+  vllm-router --backend vllm --pd-disaggregation \\
     --prefill http://prefill1:8000 9000 \\    # With bootstrap port
     --prefill http://prefill2:8000 none \\    # Explicitly no bootstrap port
     --prefill http://prefill3:8000 \\         # Defaults to no bootstrap port
     --decode http://decode1:8001 --decode http://decode2:8001
 
   # PD mode with different policies for prefill and decode
-  vllm-router --vllm-pd-disaggregation \\
+  vllm-router --backend vllm --pd-disaggregation \\
     --prefill http://prefill1:8000 --prefill http://prefill2:8000 \\
     --decode http://decode1:8001 --decode http://decode2:8001 \\
     --prefill-policy cache_aware --decode-policy power_of_two

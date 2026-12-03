@@ -13,9 +13,25 @@ class RouterArgs:
     host: str = "127.0.0.1"
     port: int = 30000
 
+    # Canonical backend options. Legacy fields below remain accepted by callers.
+    backend: Optional[str] = None
+    pd_disaggregation: bool = False
+    discovery_address: Optional[str] = None
+    migration_protocol: Optional[str] = None
+    rdma_link_type: Optional[str] = None
+    with_gdr: Optional[bool] = None
+    dummy_prefill: bool = False
+    sticky_load_metric: Optional[str] = None
+
     # PD-specific configuration
     mini_lb: bool = False
     vllm_pd_disaggregation: bool = False  # Enable vLLM PD disaggregated mode
+    lmdeploy_backend: bool = False
+    lmdeploy_pd_disaggregation: bool = False
+    lmdeploy_migration_protocol: str = "rdma"
+    lmdeploy_rdma_link_type: str = "roce"
+    lmdeploy_with_gdr: bool = True
+    lmdeploy_dummy_prefill: bool = False
     prefill_urls: List[tuple] = dataclasses.field(
         default_factory=list
     )  # List of (url, bootstrap_port)
@@ -157,6 +173,48 @@ class RouterArgs:
             help="JSON object overriding Program-level scheduling defaults (requires the enable flag)",
         )
 
+        parser.add_argument(
+            f"--{prefix}backend", choices=["vllm", "lmdeploy"], default=None
+        )
+        parser.add_argument(f"--{prefix}pd-disaggregation", action="store_true")
+        parser.add_argument(
+            f"--{prefix}lmdeploy-backend", action="store_true", help=argparse.SUPPRESS
+        )
+        parser.add_argument(
+            f"--{prefix}lmdeploy-pd-disaggregation",
+            action="store_true",
+            help=argparse.SUPPRESS,
+        )
+        parser.add_argument(
+            f"--{prefix}migration-protocol",
+            f"--{prefix}lmdeploy-migration-protocol",
+            choices=["rdma", "nvlink"],
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}rdma-link-type",
+            f"--{prefix}lmdeploy-rdma-link-type",
+            choices=["ib", "roce"],
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}disable-gdr",
+            f"--{prefix}lmdeploy-disable-gdr",
+            action="store_false",
+            dest=f"{prefix.replace('-', '_')}with_gdr",
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}dummy-prefill",
+            f"--{prefix}lmdeploy-dummy-prefill",
+            action="store_true",
+        )
+        parser.add_argument(
+            f"--{prefix}sticky-load-metric",
+            choices=["sessions", "requests"],
+            default=None,
+        )
+
         # Routing policy configuration
         parser.add_argument(
             f"--{prefix}policy",
@@ -170,6 +228,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "sticky_least_loaded_requests",
             ],
             help="Load balancing policy to use. In PD mode, prefill and decode inherit this policy unless overridden",
         )
@@ -185,6 +244,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "sticky_least_loaded_requests",
             ],
             help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
         )
@@ -200,6 +260,7 @@ class RouterArgs:
                 "power_of_two",
                 "consistent_hash",
                 "sticky_least_loaded",
+                "sticky_least_loaded_requests",
             ],
             help="Specific policy for decode nodes in PD mode. Defaults to --policy",
         )
@@ -281,7 +342,7 @@ class RouterArgs:
         parser.add_argument(
             f"--{prefix}vllm-pd-disaggregation",
             action="store_true",
-            help="Enable vLLM PD (Prefill-Decode) disaggregated mode",
+            help=argparse.SUPPRESS,
         )
         parser.add_argument(
             f"--{prefix}prefill",
@@ -439,6 +500,7 @@ class RouterArgs:
             help="Label selector for decode server pods in PD mode (format: key1=value1 key2=value2)",
         )
         parser.add_argument(
+            f"--{prefix}discovery-address",
             f"--{prefix}vllm-discovery-address",
             type=str,
             default=None,
@@ -644,7 +706,81 @@ class RouterArgs:
 
         return cls(**args_dict)
 
+    def resolve_backend_options(self):
+        """Translate public backend options to the existing native backend fields."""
+        if self.vllm_pd_disaggregation and self.lmdeploy_pd_disaggregation:
+            raise ValueError("legacy P/D selectors are mutually exclusive")
+        legacy_lmdeploy = self.lmdeploy_backend or self.lmdeploy_pd_disaggregation
+        backend = self.backend or ("lmdeploy" if legacy_lmdeploy else "vllm")
+        if backend not in ("vllm", "lmdeploy"):
+            raise ValueError("backend must be vllm or lmdeploy")
+        if (legacy_lmdeploy and backend != "lmdeploy") or (
+            self.vllm_pd_disaggregation and backend != "vllm"
+        ):
+            raise ValueError("legacy backend selector conflicts with --backend")
+        if self.vllm_pd_disaggregation and legacy_lmdeploy:
+            raise ValueError("legacy P/D selector conflicts with LMDeploy backend")
+        if (
+            self.discovery_address
+            and self.vllm_discovery_address
+            and (self.discovery_address != self.vllm_discovery_address)
+        ):
+            raise ValueError("conflicting discovery addresses")
+        discovery = self.discovery_address or self.vllm_discovery_address
+        if backend != "vllm" and discovery:
+            raise ValueError("discovery-address requires --backend vllm")
+        lmdeploy_options = (
+            self.migration_protocol is not None
+            or self.rdma_link_type is not None
+            or self.with_gdr is not None
+            or self.dummy_prefill
+            or self.lmdeploy_migration_protocol != "rdma"
+            or self.lmdeploy_rdma_link_type != "roce"
+            or not self.lmdeploy_with_gdr
+            or self.lmdeploy_dummy_prefill
+        )
+        if backend != "lmdeploy" and lmdeploy_options:
+            raise ValueError("migration/RDMA/GDR options require --backend lmdeploy")
+        if self.sticky_load_metric not in (None, "sessions", "requests"):
+            raise ValueError("sticky_load_metric must be sessions or requests")
+        pd = (
+            self.pd_disaggregation
+            or self.vllm_pd_disaggregation
+            or self.lmdeploy_pd_disaggregation
+        )
+        self.backend = backend
+        self.lmdeploy_backend = backend == "lmdeploy"
+        self.vllm_pd_disaggregation = pd and backend == "vllm"
+        self.lmdeploy_pd_disaggregation = pd and backend == "lmdeploy"
+        self.vllm_discovery_address = discovery
+        self.lmdeploy_migration_protocol = (
+            self.migration_protocol or self.lmdeploy_migration_protocol
+        )
+        self.lmdeploy_rdma_link_type = (
+            self.rdma_link_type or self.lmdeploy_rdma_link_type
+        )
+        if self.with_gdr is not None:
+            self.lmdeploy_with_gdr = self.with_gdr
+        self.lmdeploy_dummy_prefill = self.dummy_prefill or self.lmdeploy_dummy_prefill
+        policies = (
+            (self.policy, self.prefill_policy, self.decode_policy)
+            if pd
+            else (self.policy,)
+        )
+        request_metric = self.sticky_load_metric == "requests" or (
+            self.sticky_load_metric is None and backend == "lmdeploy"
+        )
+        requests = any(
+            policy == "sticky_least_loaded_requests"
+            or (policy == "sticky_least_loaded" and request_metric)
+            for policy in policies
+        )
+        if pd and requests:
+            raise ValueError("request-load sticky is supported only in regular mode")
+        return self
+
     def _validate_router_args(self):
+        self.resolve_backend_options()
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
         ):

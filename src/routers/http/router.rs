@@ -279,6 +279,7 @@ struct SelectedWorker {
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
 pub struct Router {
+    lmdeploy_backend: bool,
     epd: Option<super::epd::EncoderStage>,
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
@@ -596,6 +597,7 @@ impl Router {
         });
 
         Ok(Router {
+            lmdeploy_backend: ctx.router_config.lmdeploy_backend,
             epd: ctx
                 .router_config
                 .epd
@@ -1491,6 +1493,11 @@ impl Router {
             ) if route == "/v1/completions" => completion.extract_text_for_grpc_routing(),
             _ => typed_req.extract_text_for_routing(),
         };
+        let text = if self.policy_for_model(model_id).name() == "sticky_least_loaded" {
+            serde_json::to_string(typed_req).unwrap_or(text)
+        } else {
+            text
+        };
         let text = &text;
         let prepared = &prepared;
         let completion = completion.as_ref();
@@ -1941,7 +1948,8 @@ impl Router {
                     }
                 };
 
-                // Use the original json_val without modification
+                let json_val =
+                    crate::protocols::lmdeploy::outbound(json_val, self.lmdeploy_backend);
 
                 let request_url = format!("{}{}", worker_url_prefix, route);
                 (
@@ -1952,7 +1960,13 @@ impl Router {
             } else {
                 let request_url = format!("{}{}", worker_url, route);
                 (
-                    if let Some(completion) = completion {
+                    if self.lmdeploy_backend && route == "/v1/chat/completions" {
+                        let body = serde_json::to_value(typed_req)
+                            .expect("serializable generation request");
+                        self.client
+                            .post(&request_url)
+                            .json(&crate::protocols::lmdeploy::outbound(body, true))
+                    } else if let Some(completion) = completion {
                         completion.forward_request(&self.client, &request_url, headers, typed_req)
                     } else {
                         self.client.post(&request_url).json(typed_req)
@@ -2020,8 +2034,8 @@ impl Router {
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
-        if !is_stream {
-            // For non-streaming requests, preserve headers
+        if !is_stream || !status.is_success() {
+            // Keep upstream errors in their original format.
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
             if stages_on {
@@ -2370,6 +2384,67 @@ impl Router {
                 }
             }
         }
+    }
+
+    /// Register a worker without waiting for its HTTP server to become healthy.
+    ///
+    /// LMDeploy registers from FastAPI's startup callback, before uvicorn starts
+    /// accepting requests. Performing a synchronous health check from
+    /// `/nodes/add` would therefore deadlock registration until the router's
+    /// startup timeout expires. The central health checker takes over after the
+    /// worker has been registered.
+    pub fn register_worker_unchecked(&self, worker_url: &str) -> Result<String, String> {
+        let worker_urls = if self.intra_node_data_parallel_size > 1 {
+            (0..self.intra_node_data_parallel_size)
+                .map(|rank| format!("{}@{}", worker_url, rank))
+                .collect()
+        } else {
+            vec![worker_url.to_string()]
+        };
+
+        if worker_urls
+            .iter()
+            .any(|url| self.worker_registry.get_by_url(url).is_some())
+        {
+            return Err(format!("Worker {} already exists", worker_url));
+        }
+
+        for url in worker_urls {
+            let worker_arc: Arc<dyn Worker> = if self.intra_node_data_parallel_size > 1 {
+                let (base_url, dp_rank) = dp_utils::parse_worker_url(&url);
+                Arc::new(
+                    DPAwareWorker::new(
+                        base_url,
+                        dp_rank.unwrap_or(0),
+                        self.intra_node_data_parallel_size,
+                        WorkerType::Regular,
+                    )
+                    .with_circuit_breaker_config(self.circuit_breaker_config.clone()),
+                )
+            } else {
+                Arc::new(
+                    BasicWorker::new(url.clone(), WorkerType::Regular)
+                        .with_circuit_breaker_config(self.circuit_breaker_config.clone()),
+                )
+            };
+
+            self.worker_registry.register(worker_arc.clone());
+            let model_id = worker_arc.model_id();
+            let policy = self.policy_registry.on_worker_added(model_id, None);
+            if policy.name() == "cache_aware" {
+                if let Some(cache_aware) = policy
+                    .as_any()
+                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                {
+                    let model_workers = self.worker_registry.get_by_model_fast(model_id);
+                    cache_aware.init_workers(&model_workers);
+                }
+            }
+            info!("Registered worker without startup health check: {}", url);
+        }
+
+        RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
+        Ok(format!("Successfully added worker: {}", worker_url))
     }
 
     pub fn remove_worker(&self, worker_url: &str) {
@@ -3407,6 +3482,121 @@ impl RouterTrait for Router {
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
+    #[tokio::test]
+    async fn test_streaming_generation_preserves_upstream_errors() {
+        use crate::config::RouterConfig;
+        use crate::server::{build_app_with_request_tracing, AppContext, AppState};
+        use axum::routing::post;
+        use serde_json::{json, Value};
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        const ERROR: &str =
+            r#"{"error":{"message":"invalid repetition_penalty","type":"invalid_request_error"}}"#;
+        const SSE: &str = "data: {\"choices\":[]}\n\ndata: [DONE]\n\n";
+        async fn upstream(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let status = StatusCode::from_bytes(headers["x-test-status"].as_bytes()).unwrap();
+            let (content_type, payload) = match status {
+                StatusCode::OK if body["stream"] == true => ("text/event-stream", SSE),
+                StatusCode::OK => ("application/json", r#"{"choices":[]}"#),
+                StatusCode::INTERNAL_SERVER_ERROR => ("text/plain; charset=utf-8", "backend error"),
+                _ => ("application/json", ERROR),
+            };
+            Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, content_type)
+                .header("x-backend-id", "test-worker")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_url = format!("http://{}", listener.local_addr().unwrap());
+        let backend = axum::Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .route("/v1/completions", post(upstream));
+        let backend_task = tokio::spawn(async move {
+            axum::serve(listener, backend).await.unwrap();
+        });
+
+        let mut router = create_test_sticky_router(&[&worker_url]);
+        router.client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        router.retry_config.max_retries = 0;
+        let worker = router.worker_registry.get_by_url(&worker_url).unwrap();
+        let context = AppContext::new(
+            RouterConfig::default(),
+            router.client.clone(),
+            4,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let state = Arc::new(AppState {
+            router: Arc::new(router),
+            context: Arc::new(context),
+            concurrency_queue_tx: None,
+            router_manager: None,
+        });
+        let app = build_app_with_request_tracing(state, 1024 * 1024, vec![], vec![], true, false);
+
+        for path in ["/v1/chat/completions", "/v1/completions"] {
+            for stream in [false, true] {
+                for status in [
+                    StatusCode::OK,
+                    StatusCode::BAD_REQUEST,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ] {
+                    let mut payload = json!({"model": "test-model", "stream": stream});
+                    if path == "/v1/chat/completions" {
+                        payload["messages"] = json!([{"role": "user", "content": "hi"}]);
+                    } else {
+                        payload["prompt"] = json!("hi");
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(path)
+                                .header(CONTENT_TYPE, "application/json")
+                                .header("x-test-status", status.as_str())
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let (content_type, body) = match status {
+                        StatusCode::OK if stream => ("text/event-stream", SSE),
+                        StatusCode::OK => ("application/json", r#"{"choices":[]}"#),
+                        StatusCode::INTERNAL_SERVER_ERROR => {
+                            ("text/plain; charset=utf-8", "backend error")
+                        }
+                        _ => ("application/json", ERROR),
+                    };
+                    assert_eq!(response.status(), status, "{path}, stream={stream}");
+                    assert_eq!(
+                        response.headers()[CONTENT_TYPE],
+                        content_type,
+                        "{path}, stream={stream}, status={status}"
+                    );
+                    assert_eq!(response.headers()["x-backend-id"], "test-worker");
+                    if !status.is_success() {
+                        assert_eq!(worker.load(), 0);
+                    }
+                    let forwarded = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                    assert_eq!(forwarded.as_ref(), body.as_bytes());
+                    assert_eq!(worker.load(), 0);
+                }
+            }
+        }
+        backend_task.abort();
+    }
+
     use super::*;
     use std::collections::HashMap;
 
@@ -5334,6 +5524,21 @@ mod tests {
         router
     }
 
+    fn create_test_sticky_router(urls: &[&str]) -> Router {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::StickyLeastLoadedRequests,
+        ));
+        for url in urls {
+            router.worker_registry.register(Arc::new(BasicWorker::new(
+                url.to_string(),
+                WorkerType::Regular,
+            )));
+        }
+        router
+    }
+
     fn create_test_regular_router() -> Router {
         // Create registries
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -5349,6 +5554,7 @@ mod tests {
 
         let (_, rx) = tokio::sync::watch::channel(HashMap::new());
         Router {
+            lmdeploy_backend: false,
             epd: None,
             worker_registry,
             policy_registry,
@@ -5384,6 +5590,7 @@ mod tests {
 
         let (_, rx) = tokio::sync::watch::channel(HashMap::new());
         Router {
+            lmdeploy_backend: false,
             worker_registry,
             policy_registry,
             worker_startup_timeout_secs: 5,
@@ -6824,6 +7031,7 @@ mod tests {
 
         let (_, rx) = tokio::sync::watch::channel(HashMap::new());
         Router {
+            lmdeploy_backend: false,
             worker_registry,
             policy_registry,
             epd: None,

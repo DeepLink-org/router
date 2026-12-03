@@ -17,6 +17,7 @@ def policy_from_str(policy_str: Optional[str]) -> PolicyType:
         "power_of_two": PolicyType.PowerOfTwo,
         "consistent_hash": PolicyType.ConsistentHash,
         "sticky_least_loaded": PolicyType.StickyLeastLoaded,
+        "sticky_least_loaded_requests": PolicyType.StickyLeastLoadedRequests,
     }
     return policy_map[policy_str]
 
@@ -118,29 +119,83 @@ class Router:
         if router is not None:
             self._router = router
         else:
-            # Create _Router from kwargs
+            backend_fields = (
+                "backend",
+                "pd_disaggregation",
+                "discovery_address",
+                "migration_protocol",
+                "rdma_link_type",
+                "with_gdr",
+                "dummy_prefill",
+                "sticky_load_metric",
+                "vllm_pd_disaggregation",
+                "vllm_discovery_address",
+                "lmdeploy_backend",
+                "lmdeploy_pd_disaggregation",
+                "lmdeploy_migration_protocol",
+                "lmdeploy_rdma_link_type",
+                "lmdeploy_with_gdr",
+                "lmdeploy_dummy_prefill",
+            )
+            if any(field in kwargs for field in backend_fields[:8]):
+                options = RouterArgs(
+                    **{
+                        field: kwargs.pop(field)
+                        for field in backend_fields
+                        if field in kwargs
+                    }
+                )
+                options.resolve_backend_options()
+                for field in backend_fields[8:]:
+                    kwargs[field] = getattr(options, field)
+                requests = options.sticky_load_metric == "requests" or (
+                    options.sticky_load_metric is None and options.lmdeploy_backend
+                )
+                for field in ("policy", "prefill_policy", "decode_policy"):
+                    if kwargs.get(field) == PolicyType.StickyLeastLoaded and requests:
+                        kwargs[field] = PolicyType.StickyLeastLoadedRequests
             self._router = _Router(**kwargs)
 
     @staticmethod
     def from_args(args: RouterArgs) -> "Router":
         """Create a router from a RouterArgs instance."""
 
-        args_dict = vars(args)
+        args.resolve_backend_options()
+        args_dict = vars(args).copy()
+        metric = args_dict.pop("sticky_load_metric")
+        for field in (
+            "backend",
+            "pd_disaggregation",
+            "discovery_address",
+            "migration_protocol",
+            "rdma_link_type",
+            "with_gdr",
+            "dummy_prefill",
+        ):
+            args_dict.pop(field)
         # Convert RouterArgs to _Router parameters
+        pd_mode = (
+            args_dict["vllm_pd_disaggregation"]
+            or args_dict["lmdeploy_pd_disaggregation"]
+        )
         args_dict["worker_urls"] = (
             []
-            if args_dict["service_discovery"] or args_dict["vllm_pd_disaggregation"]
+            if args_dict["service_discovery"] or pd_mode
             else args_dict["worker_urls"]
         )
-        args_dict["policy"] = policy_from_str(args_dict["policy"])
-        args_dict["prefill_urls"] = (
-            args_dict["prefill_urls"] if args_dict["vllm_pd_disaggregation"] else None
-        )
-        args_dict["decode_urls"] = (
-            args_dict["decode_urls"] if args_dict["vllm_pd_disaggregation"] else None
-        )
-        args_dict["prefill_policy"] = policy_from_str(args_dict["prefill_policy"])
-        args_dict["decode_policy"] = policy_from_str(args_dict["decode_policy"])
+
+        def backend_policy(value):
+            if value == "sticky_least_loaded" and (
+                metric == "requests"
+                or (metric is None and args_dict["lmdeploy_backend"])
+            ):
+                value = "sticky_least_loaded_requests"
+            return policy_from_str(value)
+
+        for field in ("policy", "prefill_policy", "decode_policy"):
+            args_dict[field] = backend_policy(args_dict[field])
+        args_dict["prefill_urls"] = args_dict["prefill_urls"] if pd_mode else None
+        args_dict["decode_urls"] = args_dict["decode_urls"] if pd_mode else None
 
         # remove mini_lb parameter
         args_dict.pop("mini_lb")

@@ -5,6 +5,10 @@
 
 A high-performance and light-weight request forwarding system for vLLM large scale deployments, providing advanced load balancing methods and prefill/decode disaggregation support.
 
+For this branch's vLLM/LMDeploy entrypoints, patch provenance and packaging, see the
+[v0.1.17 migration guide](docs/unified-router-migration.md) and
+[Router 整理说明](docs/router-consolidation.zh-CN.md).
+
 ### Key Features
 
 - **Core Architecture**: Request routing framework and async processing patterns
@@ -104,6 +108,9 @@ v0.1 resource / fail-closed defaults on attached routes (not configurable via CL
 - **Queue full**: when the bounded worker queue is saturated, matching requests get **503**.
 
 Prometheus metrics for the WASM runtime are deferred to a later revision.
+
+See [OpenTelemetry tracing](docs/observability/opentelemetry.md) for trace propagation and
+Collector setup.
 
 #### Prefill-Decode Disaggregation
 ```bash

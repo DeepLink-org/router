@@ -13,6 +13,10 @@ crate-type = ["cdylib", "rlib"]
 name = "vllm-router"
 path = "src/main.rs"
 
+[[bin]]
+name = "lmdeploy-router"
+path = "src/bin/lmdeploy-router.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
@@ -34,7 +38,7 @@ rand = "0.9.2"
 reqwest = { version = "0.13", features = ["stream", "blocking", "json"] }
 futures-util = "0.3"
 futures = "0.3"
-pyo3 = { version = "0.26", features = ["extension-module"] }
+pyo3 = { version = "0.26", features = ["extension-module"], optional = true }
 dashmap = "6.1.0"
 http = "1.1.0"
 mime = "0.3"
@@ -54,6 +58,8 @@ opentelemetry-otlp = { version = "0.27", features = ["trace", "grpc-tonic"] }
 tracing-opentelemetry = "0.28"
 opentelemetry-http = "0.27"
 chrono = "0.4"
+base64 = "0.22"
+ring = "0.17"
 kube = { version = "1.1.0", features = ["runtime", "derive"] }
 k8s-openapi = { version = "0.25.0", features = ["v1_33"] }
 metrics = "0.24.2"
@@ -111,6 +117,8 @@ vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0"
 vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
 
 [features]
+default = ["python"]
+python = ["dep:pyo3"]
 # Every Rust test file is gated on these. `cargo test` compiles a group
 # only when its features are passed, for example `--features cpu,ready`.
 cpu = []
@@ -332,6 +340,7 @@ path = "tests/rust/tokenizer_integration.rs"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [profile.dev]
 opt-level = 0
@@ -347,3 +356,13 @@ codegen-units = 1
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 1
+
+[[test]]
+name = "lmdeploy_registration_test"
+path = "tests/rust/lmdeploy_registration_test.rs"
+required-features = ["cpu", "ready"]
+
+[[test]]
+name = "otel_excluded_route_test"
+path = "tests/rust/otel_excluded_route_test.rs"
+required-features = ["cpu", "ready"]
