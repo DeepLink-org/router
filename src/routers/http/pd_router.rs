@@ -1735,7 +1735,11 @@ impl PdRouterBase {
     }
 
     pub fn readiness(&self) -> Response {
-        // PD router is ready if it has at least one healthy prefill AND one healthy decode worker
+        self.readiness_with_prefill_required(true)
+    }
+
+    pub(super) fn readiness_with_prefill_required(&self, require_prefill: bool) -> Response {
+        // Dummy prefill needs only Decode; all other P/D modes require both roles.
         let prefill_workers = self.worker_registry.get_prefill_workers();
         let decode_workers = self.worker_registry.get_decode_workers();
 
@@ -1746,7 +1750,7 @@ impl PdRouterBase {
         let total_prefill = prefill_workers.len();
         let total_decode = decode_workers.len();
 
-        if healthy_prefill_count > 0 && healthy_decode_count > 0 {
+        if (!require_prefill || healthy_prefill_count > 0) && healthy_decode_count > 0 {
             Json(json!({
                 "status": "ready",
                 "prefill": {
@@ -1761,7 +1765,7 @@ impl PdRouterBase {
             .into_response()
         } else {
             let mut reasons = Vec::new();
-            if healthy_prefill_count == 0 {
+            if require_prefill && healthy_prefill_count == 0 {
                 reasons.push("no healthy prefill workers");
             }
             if healthy_decode_count == 0 {

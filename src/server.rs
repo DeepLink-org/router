@@ -1216,17 +1216,23 @@ pub fn build_app_with_wasm_middleware(
         middleware::concurrency_limit_middleware,
     ));
 
-    let public_routes = Router::new()
+    let mut public_routes = Router::new()
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/v1/models", get(v1_models))
         .route("/get_model_info", get(get_model_info))
-        .route("/get_server_info", get(get_server_info))
-        .route("/nodes/status", get(lmdeploy_node_status))
-        .route("/nodes/add", post(add_lmdeploy_node))
-        .route("/nodes/remove", post(remove_lmdeploy_node));
+        .route("/get_server_info", get(get_server_info));
+
+    // Native LMDeploy registration does not send an Authorization header.
+    // Expose this compatibility API only when that backend was selected.
+    if app_state.context.router_config.is_lmdeploy_backend() {
+        public_routes = public_routes
+            .route("/nodes/status", get(lmdeploy_node_status))
+            .route("/nodes/add", post(add_lmdeploy_node))
+            .route("/nodes/remove", post(remove_lmdeploy_node));
+    }
 
     let admin_routes = Router::new()
         .route("/add_worker", post(add_worker))

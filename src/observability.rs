@@ -1070,11 +1070,8 @@ pub async fn request_middleware(mut request: Request, next: Next) -> Response {
     request
         .headers_mut()
         .insert(OBS_ID, HeaderValue::from_str(&id).unwrap());
-    if !request.headers().contains_key("x-request-id") {
-        if let Ok(value) = HeaderValue::from_str(&client_id) {
-            request.headers_mut().insert("x-request-id", value);
-        }
-    }
+    // Generated correlation IDs must not become session-routing inputs.
+    // client_request() adds them to outbound requests after worker selection.
     let state = Arc::new(Mutex::new(RequestState {
         id: id.clone(),
         client_id: client_id.clone(),

@@ -15,8 +15,9 @@ use vllm_router_rs::{
     server::{build_app_with_request_tracing, AppContext, AppState},
 };
 
-async fn regular_app() -> (Router, Arc<AppContext>) {
+async fn regular_app(lmdeploy: bool) -> (Router, Arc<AppContext>) {
     let config = RouterConfig {
+        lmdeploy_backend: lmdeploy,
         mode: RoutingMode::Regular {
             worker_urls: Vec::new(),
         },
@@ -28,7 +29,11 @@ async fn regular_app() -> (Router, Arc<AppContext>) {
             Client::new(),
             config.max_concurrent_requests,
             config.rate_limit_tokens_per_second,
-            Vec::new(),
+            if lmdeploy {
+                Vec::new()
+            } else {
+                vec!["http://127.0.0.1:9/validate".into()]
+            },
         )
         .unwrap(),
     );
@@ -113,7 +118,7 @@ async fn json_request(app: Router, method: &str, uri: &str, body: Value) -> (Sta
 
 #[tokio::test]
 async fn lmdeploy_hybrid_registration_is_immediate_and_idempotent() {
-    let (app, context) = regular_app().await;
+    let (app, context) = regular_app(true).await;
     let url = "http://127.0.0.1:49151";
     let node = json!({
         "url": url,
@@ -178,4 +183,25 @@ async fn lmdeploy_pd_registration_dispatches_prefill_and_decode_roles() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn vllm_does_not_expose_unauthenticated_lmdeploy_management() {
+    let (app, context) = regular_app(false).await;
+    let url = "http://127.0.0.1:49155";
+    context.worker_registry.register(Arc::from(
+        vllm_router_rs::core::WorkerFactory::create_regular(url.into()),
+    ));
+    let node = json!({"url": "http://127.0.0.1:49156", "status": {"role": 1}});
+    for (method, path, body) in [
+        ("POST", "/nodes/add", node),
+        ("POST", "/nodes/remove", json!({"url": url})),
+        ("GET", "/nodes/status", Value::Null),
+    ] {
+        let (status, _) = json_request(app.clone(), method, path, body).await;
+        assert!(!status.is_success());
+        let workers = context.worker_registry.get_all();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].url(), url);
+    }
 }

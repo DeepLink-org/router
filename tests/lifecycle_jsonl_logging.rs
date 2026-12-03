@@ -1,3 +1,5 @@
+#![cfg(all(feature = "cpu", feature = "ready"))]
+
 use std::fs;
 use tracing::Level;
 use vllm_router_rs::logging::{init_logging, LoggingConfig};

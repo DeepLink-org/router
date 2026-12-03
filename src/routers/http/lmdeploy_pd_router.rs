@@ -9,6 +9,7 @@
 use super::dp_utils;
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError};
+use super::router::{hold_request_load_until_body_done, RequestLoadGuard};
 use crate::config::{LMDeployMigrationProtocol, LMDeployRdmaConfig, LMDeployRdmaLinkType};
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
@@ -30,11 +31,42 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::OnceCell;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-type P2PConnections = Arc<DashMap<(String, String), Arc<OnceCell<()>>>>;
+type P2PConnections = Arc<DashMap<(String, String), Arc<P2PConnection>>>;
+
+#[derive(Debug, Default)]
+struct P2PConnection {
+    initialized: Arc<RwLock<bool>>,
+    invalidated: AtomicBool,
+    retired: AtomicBool,
+}
+
+/// A read lease prevents reconnect/removal until the response body is finished
+/// or dropped. The write side serializes initialization and rollback as well.
+#[derive(Debug)]
+struct P2PLease {
+    connection: Arc<P2PConnection>,
+    _guard: OwnedRwLockReadGuard<bool>,
+}
+
+impl P2PLease {
+    fn invalidate(&self) {
+        self.connection.invalidated.store(true, Ordering::Release);
+    }
+}
+
+fn hold_p2p_lease(response: Response, lease: Option<P2PLease>) -> Response {
+    let Some(lease) = lease else { return response };
+    let (parts, body) = response.into_parts();
+    let stream = Box::pin(body.into_data_stream());
+    let stream = futures_util::stream::unfold((stream, lease), |(mut stream, lease)| async move {
+        stream.next().await.map(|item| (item, (stream, lease)))
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
+}
 
 /// lmdeploy PD Router that extends PdRouterBase with lmdeploy-specific request handling
 #[derive(Debug)]
@@ -309,38 +341,43 @@ impl LMDeployPDRouter {
         })
     }
 
-    /// Ensure P2P RDMA connection between prefill and decode is established.
-    /// Cached per (prefill_base_url, decode_base_url) pair.
+    /// Keep one stable state per pair, including failed initialization attempts.
+    /// Reconnection waits for every request using the previous connection.
     async fn ensure_p2p_connection(
         &self,
         prefill_base_url: &str,
         decode_base_url: &str,
-    ) -> Result<(), String> {
+    ) -> Result<P2PLease, String> {
         let key = (prefill_base_url.to_string(), decode_base_url.to_string());
-        let cell = self
-            .p2p_pool
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone();
-
-        let result = cell
-            .get_or_try_init(|| async {
-                self.establish_p2p_connection(prefill_base_url, decode_base_url)
-                    .await
-            })
-            .await
-            .map(|_| ());
-
-        if result.is_err() {
-            // Remove only the cell that failed. Another request may already have
-            // replaced it with a new initialization attempt.
-            if let Entry::Occupied(entry) = self.p2p_pool.entry(key) {
-                if Arc::ptr_eq(entry.get(), &cell) {
-                    entry.remove();
-                }
-            }
+        let connection = self.p2p_pool.entry(key).or_default().clone();
+        let ready = connection.initialized.clone().read_owned().await;
+        if connection.retired.load(Ordering::Acquire) {
+            return Err("P/D worker connection is being removed".into());
         }
-        result
+        let ready = if *ready && !connection.invalidated.load(Ordering::Acquire) {
+            ready
+        } else {
+            drop(ready);
+            let mut ready = connection.initialized.clone().write_owned().await;
+            if connection.retired.load(Ordering::Acquire) {
+                return Err("P/D worker connection is being removed".into());
+            }
+            if connection.invalidated.swap(false, Ordering::AcqRel) {
+                *ready = false;
+                Self::drop_p2p_connection(&self.http_client, prefill_base_url, decode_base_url)
+                    .await;
+            }
+            if !*ready {
+                self.establish_p2p_connection(prefill_base_url, decode_base_url)
+                    .await?;
+                *ready = true;
+            }
+            OwnedRwLockWriteGuard::downgrade(ready)
+        };
+        Ok(P2PLease {
+            connection,
+            _guard: ready,
+        })
     }
 
     async fn establish_p2p_connection(
@@ -395,8 +432,7 @@ impl LMDeployPDRouter {
         .await;
 
         if result.is_err() {
-            self.drop_p2p_connection(prefill_base_url, decode_base_url)
-                .await;
+            Self::drop_p2p_connection(&self.http_client, prefill_base_url, decode_base_url).await;
         } else {
             info!(
                 "P2P connection established successfully: prefill={}, decode={}",
@@ -553,15 +589,18 @@ impl LMDeployPDRouter {
         Ok(())
     }
 
-    async fn drop_p2p_connection(&self, prefill_base_url: &str, decode_base_url: &str) {
+    async fn drop_p2p_connection(
+        client: &reqwest::Client,
+        prefill_base_url: &str,
+        decode_base_url: &str,
+    ) {
         let requests = [
             (prefill_base_url, decode_base_url),
             (decode_base_url, prefill_base_url),
         ];
         for (local, remote) in requests {
             let url = format!("{}/distserve/p2p_drop_connect", local);
-            if let Err(error) = self
-                .http_client
+            if let Err(error) = client
                 .post(&url)
                 .json(&json!({
                     "engine_id": local,
@@ -575,30 +614,57 @@ impl LMDeployPDRouter {
         }
     }
 
-    async fn invalidate_p2p_connection(&self, prefill_base_url: &str, decode_base_url: &str) {
+    fn retire_worker_connections(
+        &self,
+        worker_url: &str,
+    ) -> Vec<((String, String), Arc<P2PConnection>)> {
         self.p2p_pool
-            .remove(&(prefill_base_url.to_string(), decode_base_url.to_string()));
-        self.drop_p2p_connection(prefill_base_url, decode_base_url)
-            .await;
+            .iter()
+            .filter_map(|entry| {
+                if entry.key().0 != worker_url && entry.key().1 != worker_url {
+                    return None;
+                }
+                entry.value().retired.store(true, Ordering::Release);
+                Some((entry.key().clone(), entry.value().clone()))
+            })
+            .collect()
+    }
+
+    async fn close_retired_connection(
+        pool: &P2PConnections,
+        client: &reqwest::Client,
+        key: (String, String),
+        connection: Arc<P2PConnection>,
+    ) {
+        let mut ready = connection.initialized.write().await;
+        if *ready {
+            Self::drop_p2p_connection(client, &key.0, &key.1).await;
+            *ready = false;
+        }
+        if let Entry::Occupied(entry) = pool.entry(key) {
+            if Arc::ptr_eq(entry.get(), &connection) {
+                entry.remove();
+            }
+        }
     }
 
     fn invalidate_worker_connections(&self, worker_url: &str) {
-        self.p2p_pool
-            .retain(|key, _| key.0 != worker_url && key.1 != worker_url);
+        let retired = self.retire_worker_connections(worker_url);
+        let pool = self.p2p_pool.clone();
+        let client = self.http_client.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for (key, connection) in retired {
+                    Self::close_retired_connection(&pool, &client, key, connection).await;
+                }
+            });
+        }
     }
 
     async fn invalidate_worker_connections_and_drop(&self, worker_url: &str) {
-        let keys: Vec<(String, String)> = self
-            .p2p_pool
-            .iter()
-            .filter(|entry| {
-                let (prefill, decode) = entry.key();
-                prefill == worker_url || decode == worker_url
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        for (prefill, decode) in keys {
-            self.invalidate_p2p_connection(&prefill, &decode).await;
+        for (key, connection) in self.retire_worker_connections(worker_url) {
+            Self::close_retired_connection(&self.p2p_pool, &self.http_client, key, connection)
+                .await;
         }
     }
 
@@ -628,6 +694,7 @@ impl LMDeployPDRouter {
             self.dummy_prefill
         );
 
+        let mut connection_lease = None;
         let (prefill_base_url, migration_request, cache_guard) = if self.dummy_prefill {
             let migration_request = self
                 .build_migration_request("dummy:dummy", &json!({}))
@@ -641,20 +708,16 @@ impl LMDeployPDRouter {
 
             // Establish the transport before preserving a prefill cache. This avoids
             // retaining KV blocks when the control-plane handshake itself fails.
-            if let Err(message) = self
-                .ensure_p2p_connection(&prefill_base_url, &decode_base_url)
-                .await
-            {
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                return Err(PDRouterError::NetworkError {
-                    message: format!(
-                        "P2P connection setup failed for ({}, {}): {}",
-                        prefill_base_url, decode_base_url, message
-                    ),
-                });
-            }
+            connection_lease = Some(self.ensure_p2p_connection(&prefill_base_url, &decode_base_url)
+                .await.map_err(|message| {
+                    RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+                    PDRouterError::NetworkError { message: format!(
+                        "P2P connection setup failed for ({prefill_base_url}, {decode_base_url}): {message}"
+                    ) }
+                })?);
 
             prefill_worker.increment_load();
+            let prefill_load = RequestLoadGuard::new(Some(prefill_worker.clone()), None);
 
             // Stage 1: Prefill
             let prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
@@ -693,7 +756,6 @@ impl LMDeployPDRouter {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    prefill_worker.decrement_load();
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                     return Err(PDRouterError::NetworkError {
                         message: format!(
@@ -706,10 +768,11 @@ impl LMDeployPDRouter {
             };
 
             let prefill_status = prefill_response.status();
+            let prefill_headers =
+                header_utils::preserve_response_headers(prefill_response.headers());
             let prefill_bytes = match prefill_response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    prefill_worker.decrement_load();
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
                     return Err(PDRouterError::NetworkError {
                         message: format!(
@@ -720,18 +783,14 @@ impl LMDeployPDRouter {
                     });
                 }
             };
-            prefill_worker.decrement_load();
+            drop(prefill_load);
 
             if !prefill_status.is_success() {
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                return Err(PDRouterError::NetworkError {
-                    message: format!(
-                        "Prefill server {} returned {}: {}",
-                        prefill_url,
-                        prefill_status,
-                        String::from_utf8_lossy(&prefill_bytes)
-                    ),
-                });
+                let mut response = Response::new(Body::from(prefill_bytes));
+                *response.status_mut() = prefill_status;
+                *response.headers_mut() = prefill_headers;
+                return Ok(response);
             }
 
             let prefill_response_json: Value =
@@ -765,6 +824,7 @@ impl LMDeployPDRouter {
 
         // Stage 2: Decode
         decode_worker.increment_load();
+        let decode_load = RequestLoadGuard::new(Some(decode_worker.clone()), None);
         let mut decode_request = original_request.clone();
         if let Some(object) = decode_request.as_object_mut() {
             object.remove("with_cache");
@@ -805,10 +865,8 @@ impl LMDeployPDRouter {
         {
             Ok(resp) => resp,
             Err(e) => {
-                decode_worker.decrement_load();
-                if !self.dummy_prefill {
-                    self.invalidate_p2p_connection(&prefill_base_url, &decode_base_url)
-                        .await;
+                if let Some(lease) = &connection_lease {
+                    lease.invalidate();
                 }
                 let full_error = error_chain(&e);
                 let duration = start_time.elapsed();
@@ -822,13 +880,9 @@ impl LMDeployPDRouter {
             }
         };
 
-        decode_worker.decrement_load();
         let status = decode_response.status();
 
-        if !status.is_success() && !self.dummy_prefill {
-            self.invalidate_p2p_connection(&prefill_base_url, &decode_base_url)
-                .await;
-        }
+        // HTTP errors reject this request; they do not establish a P2P failure.
 
         let duration = start_time.elapsed();
         RouterMetrics::record_pd_request(path);
@@ -846,7 +900,7 @@ impl LMDeployPDRouter {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if is_streaming {
+        let response = if is_streaming {
             let mut response_builder = axum::http::Response::builder().status(status);
             let mut decode_headers =
                 header_utils::preserve_response_headers(decode_response.headers());
@@ -912,7 +966,11 @@ impl LMDeployPDRouter {
                 .map_err(|e| PDRouterError::NetworkError {
                     message: format!("Failed to build response: {}", e),
                 })
-        }
+        }?;
+        Ok(hold_request_load_until_body_done(
+            hold_p2p_lease(response, connection_lease),
+            decode_load,
+        ))
     }
 
     /// Process lmdeploy request: select PD pair via policy, then run two-stage
@@ -1032,30 +1090,82 @@ impl LMDeployPDRouter {
         }
     }
 
+    /// Keep stage policies in step with dynamic registration, not just the
+    /// model-default policy maintained by PdRouterBase.
+    fn refresh_stage_policy(&self, prefill: bool, removed: &[Arc<dyn Worker>]) {
+        let (policy, workers) = if prefill {
+            (
+                self.policy_registry.get_prefill_policy(),
+                self.pd_router.worker_registry.get_prefill_workers(),
+            )
+        } else {
+            (
+                self.policy_registry.get_decode_policy(),
+                self.pd_router.worker_registry.get_decode_workers(),
+            )
+        };
+        if let Some(cache) = policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+        {
+            for worker in removed {
+                cache.remove_worker(worker.as_ref());
+            }
+        }
+        if policy.requires_initialization() {
+            policy.init_workers(&workers);
+        }
+    }
+
+    fn matching_workers(&self, url: &str) -> Vec<Arc<dyn Worker>> {
+        self.pd_router
+            .worker_registry
+            .get_all()
+            .into_iter()
+            .filter(|worker| worker.url() == url || worker.base_url() == url)
+            .collect()
+    }
+
     pub async fn add_prefill_server(&self, url: String) -> Result<String, PDRouterError> {
-        self.pd_router.add_prefill_server(url, None).await
+        let result = self.pd_router.add_prefill_server(url, None).await?;
+        self.refresh_stage_policy(true, &[]);
+        Ok(result)
     }
 
     pub async fn add_decode_server(&self, url: String) -> Result<String, PDRouterError> {
-        self.pd_router.add_decode_server(url).await
+        let result = self.pd_router.add_decode_server(url).await?;
+        self.refresh_stage_policy(false, &[]);
+        Ok(result)
     }
 
     pub fn register_prefill_server_unchecked(&self, url: String) -> Result<String, PDRouterError> {
-        self.pd_router.register_prefill_server_unchecked(url, None)
+        let result = self
+            .pd_router
+            .register_prefill_server_unchecked(url, None)?;
+        self.refresh_stage_policy(true, &[]);
+        Ok(result)
     }
 
     pub fn register_decode_server_unchecked(&self, url: String) -> Result<String, PDRouterError> {
-        self.pd_router.register_decode_server_unchecked(url)
+        let result = self.pd_router.register_decode_server_unchecked(url)?;
+        self.refresh_stage_policy(false, &[]);
+        Ok(result)
     }
 
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
+        let removed = self.matching_workers(url);
+        let result = self.pd_router.remove_prefill_server(url).await?;
+        self.refresh_stage_policy(true, &removed);
         self.invalidate_worker_connections_and_drop(url).await;
-        self.pd_router.remove_prefill_server(url).await
+        Ok(result)
     }
 
     pub async fn remove_decode_server(&self, url: &str) -> Result<String, PDRouterError> {
+        let removed = self.matching_workers(url);
+        let result = self.pd_router.remove_decode_server(url).await?;
+        self.refresh_stage_policy(false, &removed);
         self.invalidate_worker_connections_and_drop(url).await;
-        self.pd_router.remove_decode_server(url).await
+        Ok(result)
     }
 }
 
@@ -1244,7 +1354,8 @@ impl RouterTrait for LMDeployPDRouter {
     }
 
     fn readiness(&self) -> Response {
-        self.pd_router.readiness()
+        self.pd_router
+            .readiness_with_prefill_required(!self.dummy_prefill)
     }
 
     async fn route_transparent(
@@ -1287,8 +1398,11 @@ impl WorkerManagement for LMDeployPDRouter {
     }
 
     fn remove_worker(&self, worker_url: &str) {
-        self.invalidate_worker_connections(worker_url);
+        let removed = self.matching_workers(worker_url);
         self.pd_router.remove_worker(worker_url);
+        self.refresh_stage_policy(true, &removed);
+        self.refresh_stage_policy(false, &removed);
+        self.invalidate_worker_connections(worker_url);
     }
 
     fn get_worker_urls(&self) -> Vec<String> {
@@ -1554,3 +1668,7 @@ mod tests {
         assert_eq!(result["preserve_cache"], true);
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "lmdeploy_pd_review_tests.rs"]
+mod review_tests;
