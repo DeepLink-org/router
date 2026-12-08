@@ -380,14 +380,23 @@ impl LMDeployPDRouter {
             prefill_epoch: Self::engine_epoch(&prefill_info)?.to_owned(),
             decode_epoch: Self::engine_epoch(&decode_info)?.to_owned(),
         };
-        self.p2p_pool.retain(|existing, _| {
-            existing.prefill != key.prefill || existing.decode != key.decode || existing == &key
-        });
-        let cell = self
-            .p2p_pool
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone();
+        // Hot requests only read their own connection. Pruning the whole pool
+        // takes every shard's write lock and belongs on the cache-miss path.
+        let cached = self.p2p_pool.get(&key).map(|entry| entry.clone());
+        let cell = match cached {
+            Some(cell) => cell,
+            None => {
+                self.p2p_pool.retain(|existing, _| {
+                    existing.prefill != key.prefill
+                        || existing.decode != key.decode
+                        || existing == &key
+                });
+                self.p2p_pool
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(OnceCell::new()))
+                    .clone()
+            }
+        };
 
         let result = cell
             .get_or_try_init(|| async {
@@ -498,9 +507,51 @@ impl LMDeployPDRouter {
             .entry(url.to_owned())
             .or_insert_with(|| Arc::new(OnceCell::new()))
             .clone();
-        cell.get_or_try_init(|| Self::fetch_engine_info(&self.http_client, url))
-            .await
-            .cloned()
+        cell.get_or_try_init(|| async {
+            let queried_at = Instant::now();
+            let value = Self::fetch_engine_info(&self.http_client, url).await?;
+            // Rediscovery after an HTTP failure must reconcile connections too.
+            // A removed/replaced discovery cell must not invalidate newer state.
+            if let Some(current) = self.engine_info.get(url) {
+                if Arc::ptr_eq(current.value(), &cell) {
+                    Self::reconcile_engine_connections(&self.p2p_pool, url, &value, queried_at);
+                }
+            }
+            Ok::<_, String>(value)
+        })
+        .await
+        .cloned()
+    }
+
+    fn reconcile_engine_connections(
+        connections: &DashMap<ConnectionKey, Arc<OnceCell<Instant>>>,
+        url: &str,
+        info: &Value,
+        queried_at: Instant,
+    ) {
+        let epoch = info["engine_epoch"].as_str().unwrap();
+        let peers = info.get("control_peers").and_then(Value::as_object);
+        connections.retain(|key, connected| {
+            let (local_epoch, remote, remote_epoch) = if key.prefill == url {
+                (&key.prefill_epoch, &key.decode, &key.decode_epoch)
+            } else if key.decode == url {
+                (&key.decode_epoch, &key.prefill, &key.prefill_epoch)
+            } else {
+                return true;
+            };
+            if local_epoch != epoch {
+                return false;
+            }
+            // A query cannot disprove a handshake still running or completed
+            // after that query began, even if its snapshot omits the peer.
+            if connected.get().is_some_and(|at| *at <= queried_at) {
+                if let Some(peers) = peers {
+                    return peers.get(remote).and_then(Value::as_str)
+                        == Some(remote_epoch.as_str());
+                }
+            }
+            true
+        });
     }
 
     async fn refresh_engine_info(
@@ -516,28 +567,7 @@ impl LMDeployPDRouter {
                 // Removal or a newer refresh wins over this in-flight query.
                 if let Entry::Occupied(mut entry) = cache.entry(url.clone()) {
                     if Arc::ptr_eq(entry.get(), &previous) {
-                        let epoch = value["engine_epoch"].as_str().unwrap();
-                        let peers = value.get("control_peers").and_then(Value::as_object);
-                        connections.retain(|key, connected| {
-                            let (local_epoch, remote, remote_epoch) = if key.prefill == url {
-                                (&key.prefill_epoch, &key.decode, &key.decode_epoch)
-                            } else if key.decode == url {
-                                (&key.decode_epoch, &key.prefill, &key.prefill_epoch)
-                            } else {
-                                return true;
-                            };
-                            if local_epoch != epoch {
-                                return false;
-                            }
-                            // A query started before this handshake cannot disprove it.
-                            if connected.get().is_some_and(|at| *at <= queried_at) {
-                                if let Some(peers) = peers {
-                                    return peers.get(remote).and_then(Value::as_str)
-                                        == Some(remote_epoch.as_str());
-                                }
-                            }
-                            true
-                        });
+                        Self::reconcile_engine_connections(&connections, &url, &value, queried_at);
                         entry.insert(Arc::new(OnceCell::new_with(Some(value))));
                     }
                 }
@@ -1192,13 +1222,7 @@ impl LMDeployPDRouter {
         }
 
         match self
-            .process_lmd_two_stage_request(
-                request_json,
-                prefill_load,
-                decode_load,
-                path,
-                headers,
-            )
+            .process_lmd_two_stage_request(request_json, prefill_load, decode_load, path, headers)
             .await
         {
             Ok(response) => response,
@@ -1721,6 +1745,37 @@ mod tests {
             assert_eq!(peer.initializes.load(SeqCst), 1);
             assert_eq!(peer.connects.load(SeqCst), 1);
         }
+        // A reader of an unrelated connection must not stall this hot lookup.
+        let unrelated = ConnectionKey {
+            prefill: "unrelated-prefill".into(),
+            decode: "unrelated-decode".into(),
+            prefill_epoch: "p".into(),
+            decode_epoch: "d".into(),
+        };
+        router
+            .p2p_pool
+            .insert(unrelated.clone(), Arc::new(OnceCell::new()));
+        let pool = router.p2p_pool.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let read_key = unrelated.clone();
+        let reader = std::thread::spawn(move || {
+            let _entry = pool.get(&read_key).unwrap();
+            ready_tx.send(()).unwrap();
+            // Bound a regression's blocking lock acquisition instead of hanging the suite.
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        ready_rx.recv().unwrap();
+        let started = Instant::now();
+        router.ensure_p2p_connection(&p, &d).await.unwrap();
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        reader.join().unwrap();
+        router.p2p_pool.remove(&unrelated);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "hot lookup blocked for {elapsed:?}"
+        );
         // A slow periodic query cannot put a hot request back on the HTTP critical path.
         ds.block_info.store(true, SeqCst);
         let cell = router.engine_info.get(&d).unwrap().clone();
@@ -1763,6 +1818,193 @@ mod tests {
         assert_eq!(ds.initializes.load(SeqCst), 3);
         pt.abort();
         dt.abort();
+    }
+
+    #[tokio::test]
+    async fn rediscovery_reconnects_missing_control_peer_without_epoch_change() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use std::sync::atomic::Ordering::SeqCst;
+        let (p, ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let ctx = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = LMDeployPDRouter::new(
+            vec![p.clone()],
+            vec![d.clone()],
+            LMDeployMigrationProtocol::Rdma,
+            None,
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        // Recovery must come from the next request, without the periodic refresh.
+        router.info_refresh_task.abort();
+        let original = router.ensure_p2p_connection(&p, &d).await.unwrap();
+        let pw = ctx.worker_registry.get_prefill_workers()[0].clone();
+        let dw = ctx.worker_registry.get_decode_workers()[0].clone();
+        for (attempt, status) in [409, 500].into_iter().enumerate() {
+            ds.controls.write().unwrap().clear();
+            ds.decode_status.store(status, SeqCst);
+            let response = router
+                .process_lmd_two_stage_request(
+                    json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":2}),
+                    Some(RunningLoadGuard::new(pw.clone(), false)),
+                    RunningLoadGuard::new(dw.clone(), false),
+                    "/v1/chat/completions",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            drop(response);
+            assert!(!router.engine_info.contains_key(&d));
+            assert!(router.p2p_pool.contains_key(&original));
+            ds.decode_status.store(200, SeqCst);
+            let results = futures_util::future::join_all(
+                (0..20).map(|_| router.ensure_p2p_connection(&p, &d)),
+            )
+            .await;
+            for result in results {
+                assert_eq!(result.unwrap(), original);
+            }
+            for peer in [&ps, &ds] {
+                assert_eq!(peer.initializes.load(SeqCst), attempt + 2);
+                assert_eq!(peer.connects.load(SeqCst), attempt + 2);
+                assert_eq!(peer.drops.load(SeqCst), 0);
+            }
+        }
+        pt.abort();
+        dt.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_discovery_preserves_new_handshakes_and_replaced_discovery_cells() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use std::sync::atomic::Ordering::SeqCst;
+        let (p, _ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let ctx = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = Arc::new(
+            LMDeployPDRouter::new(
+                vec![p.clone()],
+                vec![d.clone()],
+                LMDeployMigrationProtocol::Rdma,
+                None,
+                false,
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        router.info_refresh_task.abort();
+        let key = router.ensure_p2p_connection(&p, &d).await.unwrap();
+        for scenario in ["pending", "completed", "replaced_discovery"] {
+            router.engine_info.remove(&d);
+            ds.controls.write().unwrap().clear();
+            ds.block_info.store(true, SeqCst);
+            let query = {
+                let (router, d) = (router.clone(), d.clone());
+                tokio::spawn(async move { router.cached_engine_info(&d).await })
+            };
+            ds.info_started.notified().await;
+            let handshake = Arc::new(OnceCell::new_with(match scenario {
+                "pending" => None,
+                "completed" => Some(Instant::now()),
+                _ => Some(Instant::now() - Duration::from_secs(1)),
+            }));
+            router.p2p_pool.insert(key.clone(), handshake.clone());
+            let replacement = Arc::new(OnceCell::new_with(Some(json!({"newer":true}))));
+            if scenario == "replaced_discovery" {
+                router.engine_info.insert(d.clone(), replacement.clone());
+            }
+            ds.block_info.store(false, SeqCst);
+            ds.info_resume.notify_one();
+            query.await.unwrap().unwrap();
+            assert!(Arc::ptr_eq(
+                router.p2p_pool.get(&key).unwrap().value(),
+                &handshake
+            ));
+            if scenario == "replaced_discovery" {
+                assert!(Arc::ptr_eq(
+                    router.engine_info.get(&d).unwrap().value(),
+                    &replacement
+                ));
+            }
+        }
+        pt.abort();
+        dt.abort();
+    }
+
+    #[test]
+    fn discovery_reconciliation_checks_epochs_and_both_peer_directions() {
+        let queried_at = Instant::now();
+        for prefill in [true, false] {
+            for peers in [
+                None,
+                Some(json!({})),
+                Some(json!({"remote":"wrong"})),
+                Some(json!({"remote":"remote-epoch"})),
+            ] {
+                let connections = DashMap::new();
+                let key = ConnectionKey {
+                    prefill: if prefill { "local" } else { "remote" }.into(),
+                    decode: if prefill { "remote" } else { "local" }.into(),
+                    prefill_epoch: if prefill {
+                        "local-epoch"
+                    } else {
+                        "remote-epoch"
+                    }
+                    .into(),
+                    decode_epoch: if prefill {
+                        "remote-epoch"
+                    } else {
+                        "local-epoch"
+                    }
+                    .into(),
+                };
+                let mut old = key.clone();
+                if prefill {
+                    old.prefill_epoch = "old".into();
+                } else {
+                    old.decode_epoch = "old".into();
+                }
+                for entry in [&key, &old] {
+                    connections.insert(
+                        entry.clone(),
+                        Arc::new(OnceCell::new_with(Some(queried_at))),
+                    );
+                }
+                let info = json!({"engine_epoch":"local-epoch", "control_peers":peers});
+                LMDeployPDRouter::reconcile_engine_connections(
+                    &connections,
+                    "local",
+                    &info,
+                    queried_at,
+                );
+                assert!(!connections.contains_key(&old));
+                let expected =
+                    peers.is_none() || peers.as_ref().unwrap()["remote"] == "remote-epoch";
+                assert_eq!(connections.contains_key(&key), expected);
+            }
+        }
     }
 
     #[tokio::test]
