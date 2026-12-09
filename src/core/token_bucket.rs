@@ -51,6 +51,7 @@ impl TokenBucket {
     }
 
     /// Try to acquire tokens immediately
+    #[allow(clippy::result_unit_err)] // Callers only inspect whether capacity was available.
     pub async fn try_acquire(&self, tokens: f64) -> Result<(), ()> {
         let mut inner = self.inner.lock().await;
 

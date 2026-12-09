@@ -574,7 +574,7 @@ impl Router {
 
         // Block on the async startup function
         runtime.block_on(async move {
-            server::startup(server::ServerConfig {
+            let result = server::startup(server::ServerConfig {
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
@@ -595,7 +595,12 @@ impl Router {
                 },
             })
             .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()));
+            // Flush queued spans before the Python-owned runtime exits.
+            if crate::otel_trace::is_otel_enabled() {
+                crate::otel_trace::shutdown_otel();
+            }
+            result
         })
     }
 }

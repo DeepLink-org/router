@@ -234,6 +234,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)] // fetch_update also compiles on supported older toolchains.
     async fn test_execute_with_retry_success_after_failures() {
         let cfg = base_retry_config();
         let remaining = Arc::new(AtomicU32::new(2));
@@ -282,6 +283,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)] // fetch_update also compiles on supported older toolchains.
     async fn test_execute_response_with_retry_success_path_and_hooks() {
         let cfg = base_retry_config();
         let remaining = Arc::new(AtomicU32::new(2));

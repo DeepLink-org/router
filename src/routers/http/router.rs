@@ -1623,7 +1623,7 @@ impl RouterTrait for Router {
             &workers,
             request_text.as_deref(),
             request_headers.as_ref(),
-            session_id.as_deref(),
+            session_id,
         ) {
             Some(idx) => idx,
             None => {
