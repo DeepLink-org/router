@@ -3,7 +3,7 @@
 //
 // lmdeploy PD protocol differs from vLLM PD:
 // - Prefill request sets pd_prefill=true, preserve_cache=true and preserves all sampling parameters
-// - Prefill response carries an opaque version 3 handoff containing the first token and MTP drafts
+// - Prefill response carries an opaque version 4 handoff containing the first token and MTP drafts
 // - P2P RDMA connection established via /distserve/p2p_initialize + /distserve/p2p_connect
 // - Decode request carries migration_request field (not kv_transfer_params)
 use super::dp_utils;
@@ -21,6 +21,7 @@ use axum::{
     extract::Request,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -282,7 +283,11 @@ impl LMDeployPDRouter {
     }
 
     fn can_reuse_prompt_tokens(request: &Value, path: &str) -> bool {
-        path == "/v1/chat/completions" && request["messages"].is_array()
+        match path {
+            "/v1/chat/completions" => request["messages"].is_array(),
+            "/v1/completions" | "/v1/responses" | "/v1/messages" => true,
+            _ => false,
+        }
     }
 
     /// Retain original media for deferred recomputation; Decode initially reuses P's processed prompt.
@@ -870,6 +875,11 @@ impl LMDeployPDRouter {
                 .header("X-Request-Id", &request_id);
             prefill_request_builder =
                 dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
+            prefill_request_builder = header_utils::propagate_headers(
+                prefill_request_builder,
+                headers,
+                &["anthropic-version", "anthropic-beta"],
+            );
 
             let prefill_response = match otel_http::send_client_request(
                 prefill_request_builder.json(&prefill_request),
@@ -889,6 +899,9 @@ impl LMDeployPDRouter {
                         self.engine_info.remove(&prefill_base_url);
                     }
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+                    if error.is_timeout() {
+                        return Err(PDRouterError::Timeout { url: prefill_url });
+                    }
                     return Err(PDRouterError::NetworkError {
                         message: format!(
                             "Prefill request failed to {}: {}",
@@ -900,6 +913,8 @@ impl LMDeployPDRouter {
             };
 
             let prefill_status = prefill_response.status();
+            let prefill_headers =
+                header_utils::preserve_response_headers(prefill_response.headers());
             let prefill_bytes = match prefill_response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -925,14 +940,10 @@ impl LMDeployPDRouter {
                     self.engine_info.remove(&prefill_base_url);
                 }
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                return Err(PDRouterError::NetworkError {
-                    message: format!(
-                        "Prefill server {} returned {}: {}",
-                        prefill_url,
-                        prefill_status,
-                        String::from_utf8_lossy(&prefill_bytes)
-                    ),
-                });
+                let mut response = Response::new(Body::from(prefill_bytes));
+                *response.status_mut() = prefill_status;
+                *response.headers_mut() = prefill_headers;
+                return Ok(response);
             }
 
             let prefill_response_json: Value =
@@ -1020,6 +1031,11 @@ impl LMDeployPDRouter {
             .header("X-Request-Id", &request_id);
         decode_request_builder =
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
+        decode_request_builder = header_utils::propagate_headers(
+            decode_request_builder,
+            headers,
+            &["anthropic-version", "anthropic-beta"],
+        );
 
         let decode_response = match otel_http::send_client_request(
             decode_request_builder.json(&decode_request),
@@ -1046,6 +1062,9 @@ impl LMDeployPDRouter {
                 RouterMetrics::record_pd_request(path);
                 RouterMetrics::record_pd_request_duration(path, duration);
                 RouterMetrics::record_pd_prefill_request(&prefill_base_url);
+                if e.is_timeout() {
+                    return Err(PDRouterError::Timeout { url: decode_url });
+                }
                 return Err(PDRouterError::NetworkError {
                     message: format!("Decode request failed to {}: {}", decode_url, full_error),
                 });
@@ -1101,7 +1120,7 @@ impl LMDeployPDRouter {
                     message: format!("Failed to build streaming response: {}", e),
                 })
         } else {
-            let decode_headers = decode_response.headers().clone();
+            let decode_headers = header_utils::preserve_response_headers(decode_response.headers());
             let body = decode_response
                 .bytes()
                 .await
@@ -1129,20 +1148,33 @@ impl LMDeployPDRouter {
         path: &str,
         _model_id: Option<&str>,
     ) -> Response {
+        if !request_json.is_object() {
+            return Self::error_response(
+                path,
+                StatusCode::BAD_REQUEST,
+                "Request body must be a JSON object",
+            );
+        }
+        if request_json
+            .get("stream")
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            return Self::error_response(path, StatusCode::BAD_REQUEST, "stream must be a boolean");
+        }
         let prefill_workers = self.pd_router.worker_registry.get_prefill_workers();
         let decode_workers = self.pd_router.worker_registry.get_decode_workers();
 
         if (!self.dummy_prefill && prefill_workers.is_empty()) || decode_workers.is_empty() {
             RouterMetrics::record_pd_error("server_selection");
-            return (
+            return Self::error_response(
+                path,
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!(
                     "No workers available: {} prefill, {} decode",
                     prefill_workers.len(),
                     decode_workers.len()
                 ),
-            )
-                .into_response();
+            );
         }
 
         let request_text = serde_json::to_string(&request_json).ok();
@@ -1172,11 +1204,11 @@ impl LMDeployPDRouter {
                 Some(idx) => idx,
                 None => {
                     RouterMetrics::record_pd_error("server_selection");
-                    return (
+                    return Self::error_response(
+                        path,
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "Prefill policy failed to select a worker".to_string(),
-                    )
-                        .into_response();
+                        "Prefill policy failed to select a worker",
+                    );
                 }
             };
             Some(RunningLoadGuard::new(
@@ -1193,11 +1225,11 @@ impl LMDeployPDRouter {
             Some(idx) => idx,
             None => {
                 RouterMetrics::record_pd_error("server_selection");
-                return (
+                return Self::error_response(
+                    path,
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "Decode policy failed to select a worker".to_string(),
-                )
-                    .into_response();
+                    "Decode policy failed to select a worker",
+                );
             }
         };
 
@@ -1230,12 +1262,92 @@ impl LMDeployPDRouter {
             Ok(response) => response,
             Err(e) => {
                 error!("LMD two-stage processing failed: {}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Request processing failed: {}", e),
-                )
-                    .into_response()
+                let status = if matches!(e, PDRouterError::Timeout { .. }) {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                Self::error_response(path, status, format!("Request processing failed: {e}"))
             }
+        }
+    }
+
+    fn error_response(path: &str, status: StatusCode, message: impl Into<String>) -> Response {
+        let anthropic = path.starts_with("/v1/messages") || path.starts_with("/anthropic/");
+        let error_type = if status.is_client_error() {
+            "invalid_request_error"
+        } else if anthropic {
+            "api_error"
+        } else {
+            "server_error"
+        };
+        let mut body = json!({"error": {"type": error_type, "message": message.into()}});
+        if anthropic {
+            body["type"] = json!("error");
+        }
+        (status, Json(body)).into_response()
+    }
+
+    /// Tokenization and model metadata need one available worker, without a PD reservation or handshake.
+    async fn route_auxiliary(
+        &self,
+        headers: Option<&HeaderMap>,
+        path: &str,
+        method: &Method,
+        body: Value,
+    ) -> Response {
+        let mut workers = self.pd_router.worker_registry.get_prefill_workers();
+        workers.extend(self.pd_router.worker_registry.get_decode_workers());
+        let Some(worker) = workers.into_iter().find(|worker| worker.is_available()) else {
+            return Self::error_response(
+                path,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No workers available",
+            );
+        };
+        let url = worker.endpoint_url(path);
+        let mut request = self
+            .pd_router
+            .client
+            .request(method.clone(), &url)
+            .bearer_auth(std::env::var("OPENAI_API_KEY").unwrap_or_default());
+        request = header_utils::propagate_headers(
+            request,
+            headers,
+            &["anthropic-version", "anthropic-beta"],
+        );
+        if *method == Method::POST {
+            request = request.json(&body);
+        }
+        let response = otel_http::send_client_request(
+            request,
+            headers,
+            ClientRequestOptions {
+                method: method.as_str(),
+                url: &url,
+                route: Some(path),
+                request_phase: None,
+            },
+        )
+        .await;
+        match response {
+            Ok(response) => {
+                let status = response.status();
+                let headers = header_utils::preserve_response_headers(response.headers());
+                let mut output = Response::new(Body::from_stream(response.bytes_stream()));
+                *output.status_mut() = status;
+                *output.headers_mut() = headers;
+                output
+            }
+            Err(error) => Self::error_response(
+                path,
+                if error.is_timeout() {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                error_chain(&error),
+            ),
         }
     }
 
@@ -1371,15 +1483,21 @@ impl RouterTrait for LMDeployPDRouter {
 
     async fn route_responses(
         &self,
-        _headers: Option<&HeaderMap>,
-        _body: &crate::protocols::spec::ResponsesRequest,
-        _model_id: Option<&str>,
+        headers: Option<&HeaderMap>,
+        body: &crate::protocols::spec::ResponsesRequest,
+        model_id: Option<&str>,
     ) -> Response {
-        (
-            StatusCode::NOT_IMPLEMENTED,
-            "LMDeploy /v1/responses does not expose the cache migration fields required for PD",
-        )
-            .into_response()
+        match serde_json::to_value(body) {
+            Ok(body) => {
+                self.process_lmd_request(headers, body, "/v1/responses", model_id)
+                    .await
+            }
+            Err(error) => Self::error_response(
+                "/v1/responses",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            ),
+        }
     }
 
     async fn get_response(&self, _headers: Option<&HeaderMap>, _response_id: &str) -> Response {
@@ -1456,6 +1574,11 @@ impl RouterTrait for LMDeployPDRouter {
         method: &Method,
         body: serde_json::Value,
     ) -> Response {
+        if (*method == Method::POST && matches!(path, "/v1/messages/count_tokens" | "/v1/encode"))
+            || (*method == Method::GET && path == "/anthropic/v1/models")
+        {
+            return self.route_auxiliary(headers, path, method, body).await;
+        }
         if *method == Method::GET && path == "/metrics" {
             let worker_url = self.metrics_prefill_url.clone().or_else(|| {
                 // Discovery-only deployments have no configured order; choose a stable URL.
@@ -1497,7 +1620,10 @@ impl RouterTrait for LMDeployPDRouter {
             )
                 .into_response();
         }
-        if !matches!(path, "/v1/chat/completions" | "/v1/completions") {
+        if !matches!(
+            path,
+            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages"
+        ) {
             return (
                 StatusCode::NOT_IMPLEMENTED,
                 format!("Endpoint {path} is not supported by the LMDeploy PD protocol"),
@@ -1544,11 +1670,12 @@ mod tests {
         block_request: std::sync::atomic::AtomicBool,
         request_started: tokio::sync::Notify,
         request_resume: tokio::sync::Notify,
+        requests: std::sync::Mutex<Vec<(String, HeaderMap, Value)>>,
     }
 
     async fn peer_server() -> (String, Arc<PeerState>, tokio::task::JoinHandle<()>) {
         use axum::{
-            extract::State,
+            extract::{OriginalUri, State},
             routing::{get, post},
             Json, Router,
         };
@@ -1560,6 +1687,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
             .route("/health", get(|| async { "ok" }))
+            .route("/anthropic/v1/models", get(|| async { Json(json!({"data":[]})) }))
             .route("/distserve/engine_info", get(|State(s): State<Arc<PeerState>>| async move {
                 s.infos.fetch_add(1, SeqCst);
                 if s.block_info.load(SeqCst) {
@@ -1588,21 +1716,180 @@ mod tests {
                 s.revokes.fetch_add(1, SeqCst);
                 Json(json!({"status":"SUCCESS"}))
             }))
-            .route("/v1/chat/completions", post(|State(s): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+            .fallback(post(|State(s): State<Arc<PeerState>>, OriginalUri(uri): OriginalUri,
+                            headers: HeaderMap, Json(body): Json<Value>| async move {
+                s.requests.lock().unwrap().push((uri.path().into(), headers, body.clone()));
                 if s.block_request.load(SeqCst) {
                     s.request_started.notify_one();
                     s.request_resume.notified().await;
+                }
+                if body["model"] == "reject" {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"invalid model"}}))).into_response();
                 }
                 if body["pd_prefill"] == true {
                     Json(json!({"prompt_token_ids":[1,2],"pd_handoff":{
                         "version":4,"transfer_id":Uuid::new_v4().to_string(),"session_id":1,
                         "engine_epoch":*s.epoch.read().unwrap()}})).into_response()
+                } else if body["stream"] == true {
+                    (StatusCode::from_u16(s.decode_status.load(SeqCst)).unwrap(),
+                     [("content-type", "text/event-stream")], "event: native\ndata: {\"ok\":true}\n\n").into_response()
                 } else {
                     (StatusCode::from_u16(s.decode_status.load(SeqCst)).unwrap(), Json(json!({"result":"ok"}))).into_response()
                 }
             })).with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, state, task)
+    }
+
+    #[tokio::test]
+    async fn native_http_endpoints_share_pd_and_auxiliary_calls_skip_migration() {
+        use crate::{
+            config::RouterConfig,
+            server::{build_app_with_request_tracing, AppContext, AppState},
+        };
+        use axum::body::to_bytes;
+        use std::sync::atomic::Ordering::SeqCst;
+        use tower::ServiceExt;
+
+        let (p, ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let context = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                64,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = Arc::new(
+            LMDeployPDRouter::new(
+                vec![p],
+                vec![d],
+                LMDeployMigrationProtocol::Rdma,
+                None,
+                false,
+                &context,
+            )
+            .await
+            .unwrap(),
+        );
+        let app = build_app_with_request_tracing(
+            Arc::new(AppState {
+                router: router.clone(),
+                context,
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            4096,
+            vec![],
+            vec![],
+            false,
+            false,
+        );
+        let request = |path: &str, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "test-beta")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        for path in [
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/responses",
+            "/v1/messages",
+        ] {
+            for stream in [false, true] {
+                let body = json!({"model":"model", "messages":[{"role":"user","content":"hi"}],
+                    "prompt":"hi", "input":"hi", "stream":stream, "max_tokens":8,
+                    "max_output_tokens":8, "temperature":0.7, "metadata":{"user_id":"session"}});
+                let response = app.clone().oneshot(request(path, body)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let output = to_bytes(response.into_body(), 4096).await.unwrap();
+                if stream {
+                    assert_eq!(&output[..], b"event: native\ndata: {\"ok\":true}\n\n");
+                }
+                let p_requests = ps.requests.lock().unwrap();
+                let d_requests = ds.requests.lock().unwrap();
+                let (p_path, p_headers, p_body) = p_requests.last().unwrap();
+                let (d_path, d_headers, d_body) = d_requests.last().unwrap();
+                assert_eq!((p_path.as_str(), d_path.as_str()), (path, path));
+                for headers in [p_headers, d_headers] {
+                    assert_eq!(headers["anthropic-version"], "2023-06-01");
+                    assert_eq!(headers["anthropic-beta"], "test-beta");
+                }
+                assert_eq!(p_body["pd_prefill"], true);
+                assert_eq!(p_body["stream"], false);
+                assert_eq!(p_body["max_tokens"], 8);
+                assert_eq!(d_body["stream"], stream);
+                assert!(d_body.get("pd_prefill").is_none());
+                assert_eq!(
+                    d_body["migration_request"]["prompt_token_ids"],
+                    json!([1, 2])
+                );
+                assert_eq!(d_body["metadata"], p_body["metadata"]);
+            }
+            let d_calls = ds.requests.lock().unwrap().len();
+            let response = app
+                .clone()
+                .oneshot(request(
+                    path,
+                    json!({"model":"reject", "messages":[], "prompt":"hi", "input":"hi"}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(ds.requests.lock().unwrap().len(), d_calls);
+        }
+        let d_calls = ds.requests.lock().unwrap().len();
+        let handshakes = ps.initializes.load(SeqCst);
+        for path in ["/v1/messages/count_tokens", "/v1/encode"] {
+            let response = app
+                .clone()
+                .oneshot(request(path, json!({"input":"hi"})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(ps
+                .requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .2
+                .get("pd_prefill")
+                .is_none());
+        }
+        assert_eq!(ds.requests.lock().unwrap().len(), d_calls);
+        assert_eq!(ps.initializes.load(SeqCst), handshakes);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/anthropic/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for body in [Value::Null, json!([]), json!({"stream":"yes"})] {
+            let response = app
+                .clone()
+                .oneshot(request("/v1/messages", body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        pt.abort();
+        dt.abort();
     }
 
     #[tokio::test]

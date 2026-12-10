@@ -20,7 +20,9 @@ use crate::{
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
 };
 use axum::{
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, Request, State},
+    extract::{
+        rejection::JsonRejection, DefaultBodyLimit, OriginalUri, Path, Query, Request, State,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -188,7 +190,10 @@ fn transparent_request_error(path: &str, message: String) -> Response {
 /// Transparent proxy handler for unmatched routes
 /// Routes requests through the router's route_transparent method
 async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let headers = req.headers().clone();
+    let mut headers = req.headers().clone();
+    if req.uri().path().starts_with("/anthropic/") {
+        use_anthropic_api_key(&mut headers);
+    }
 
     // Check authorization
     if let Err(response) = authorize_request(&state, &headers).await {
@@ -384,23 +389,62 @@ async fn v1_rerank(
         .await
 }
 
-async fn v1_responses(
+/// Keep native request bodies intact; each backend owns its protocol validation.
+async fn native_json_request(
     State(state): State<Arc<AppState>>,
-    headers: http::HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    mut headers: http::HeaderMap,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
+    let anthropic = uri.path().starts_with("/v1/messages");
     let body = match body {
         Ok(Json(body)) => body,
+        Err(rejection)
+            if anthropic
+                && matches!(
+                    rejection,
+                    JsonRejection::JsonDataError(_)
+                        | JsonRejection::JsonSyntaxError(_)
+                        | JsonRejection::MissingJsonContentType(_)
+                ) =>
+        {
+            return transparent_request_error(uri.path(), rejection.body_text());
+        }
         Err(rejection) => return openai_json_rejection(rejection),
     };
+    if anthropic {
+        use_anthropic_api_key(&mut headers);
+    }
     if let Err(response) = authorize_request(&state, &headers).await {
+        if anthropic {
+            return (
+                response.status(),
+                Json(json!({"type":"error", "error": {
+                    "type":"authentication_error", "message": AUTH_FAILURE_MESSAGE
+                }})),
+            )
+                .into_response();
+        }
         return response;
     }
 
     state
         .router
-        .route_transparent(Some(&headers), "/v1/responses", &http::Method::POST, body)
+        .route_transparent(Some(&headers), uri.path(), &http::Method::POST, body)
         .await
+}
+
+fn use_anthropic_api_key(headers: &mut http::HeaderMap) {
+    if !headers.contains_key(http::header::AUTHORIZATION) {
+        if let Some(key) = headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Ok(value) = format!("Bearer {key}").parse() {
+                headers.insert(http::header::AUTHORIZATION, value);
+            }
+        }
+    }
 }
 
 async fn v1_embeddings(
@@ -1015,7 +1059,11 @@ pub fn build_app_with_request_tracing(
         .route("/v1/completions", post(v1_completions))
         .route("/rerank", post(rerank))
         .route("/v1/rerank", post(v1_rerank))
-        .route("/v1/responses", post(v1_responses))
+        .route("/v1/responses", post(native_json_request))
+        .route("/v1/messages", post(native_json_request))
+        .route("/v1/messages/count_tokens", post(native_json_request))
+        .route("/v1/encode", post(native_json_request))
+        .route("/anthropic/v1/models", get(transparent_proxy_handler))
         .route("/v1/embeddings", post(v1_embeddings))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
@@ -1079,19 +1127,6 @@ pub fn build_app_with_request_tracing(
     let base_app = base_app
         .layer(middleware::RequestIdLayer::new(request_id_headers))
         .layer(create_cors_layer(cors_allowed_origins));
-
-    // Messages uses transparent forwarding. Trace its inference POST on the same
-    // handler and preserve the existing fallback for other methods.
-    let base_app = if enable_transparent_proxy && enable_request_tracing {
-        base_app.route(
-            "/v1/messages",
-            post(transparent_proxy_handler)
-                .layer(middleware::create_logging_layer())
-                .fallback(transparent_proxy_handler),
-        )
-    } else {
-        base_app
-    };
 
     // Choose fallback based on transparent proxy mode
     if enable_transparent_proxy {

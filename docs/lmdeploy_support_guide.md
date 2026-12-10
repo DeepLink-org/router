@@ -31,7 +31,7 @@
 | PD 协调字段 | `kv_transfer_params`（请求体内嵌） | `migration_request`（decode 请求体） |
 | KV 传输 | nixl/mooncake/moriio engine-to-engine | RDMA (DLSlime/Mooncake) out-of-band |
 | P2P 建立 | bootstrap 信息交换（无显式端点） | `/distserve/p2p_initialize` + `/distserve/p2p_connect`（显式 HTTP） |
-| Prefill 特殊参数 | `max_tokens=1, stream=false` | `max_tokens=1, with_cache=true, preserve_cache=true` |
+| Prefill 特殊参数 | `max_tokens=1, stream=false` | `pd_prefill=true, stream=false, with_cache=true, preserve_cache=true`，保留原始采样参数和输出预算 |
 | 独立 token API | `/inference/v1/generate` + `GenerateRequest{token_ids}` | `/generate` + `GenerateReqInput{input_ids}`；PD 模式的 token-in/out 使用 Chat Completions |
 
 ---
@@ -75,10 +75,19 @@ serde tag: `"lmdeploy_prefill_decode"`
 
 #### 2.2 `GenerateRequest` flatten 修复 (spec.rs)
 
-该字段用于普通 Router 的透明转发。LMDeploy 当前的 `/generate` 和 `/v1/responses`
-端点不暴露 PD 所需的 cache migration 元数据，因此 LMDeploy PD Router 会对这两个
-端点返回 `501 Not Implemented`；PD 模式只支持 `/v1/chat/completions` 和
-`/v1/completions`。
+该字段用于普通 Router 的透明转发。LMDeploy PD 模式支持 `/v1/chat/completions`、
+`/v1/completions`、`/v1/responses` 和 `/v1/messages` 的单请求生成，保持原生 JSON/SSE
+协议。`/generate` 仍返回 `501 Not Implemented`。
+
+Responses/Messages 使用原始 JSON 转发。P/D 两阶段使用同一个接口路径，P 返回内部
+v4 `pd_handoff` 和完整 `prompt_token_ids`，D 复用这些 IDs 并返回最终响应。Messages
+的 `anthropic-version` 和 `anthropic-beta` 请求头会传到两个阶段；入口支持 `x-api-key`，
+已有 Authorization 优先。后端认证继续使用 `OPENAI_API_KEY`。
+
+`POST /v1/messages/count_tokens`、`POST /v1/encode` 和 `GET /anthropic/v1/models`
+只转发到一个可用节点，优先 P，再选择 D，不建立迁移连接。Responses 的后台生成、
+历史响应引用和存储操作仍受 LMDeploy 后端能力限制。使用新增 PD 接口时需同时升级
+router、Prefill 和 Decode。
 
 **Fix**: 在 `GenerateRequest` 结构体末尾添加：
 ```rust
