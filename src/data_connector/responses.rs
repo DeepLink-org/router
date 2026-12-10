@@ -143,6 +143,7 @@ pub enum ResponseStorageError {
 pub type Result<T> = std::result::Result<T, ResponseStorageError>;
 
 /// Trait for response storage
+#[allow(clippy::double_must_use)] // async_trait generates futures that already have must_use.
 #[async_trait]
 pub trait ResponseStorage: Send + Sync {
     /// Store a new response

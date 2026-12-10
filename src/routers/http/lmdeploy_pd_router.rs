@@ -32,6 +32,8 @@ use tokio::sync::OnceCell;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+type P2pPool = Arc<DashMap<ConnectionKey, Arc<OnceCell<Instant>>>>;
+
 /// lmdeploy PD Router that extends PdRouterBase with lmdeploy-specific request handling
 #[derive(Debug)]
 pub struct LMDeployPDRouter {
@@ -50,7 +52,7 @@ pub struct LMDeployPDRouter {
     /// Keep scrapes on the first configured prefill, independent of hash-map iteration and load.
     metrics_prefill_url: Option<String>,
     /// Per-pair, single-flight P2P connection initialization.
-    p2p_pool: Arc<DashMap<ConnectionKey, Arc<OnceCell<Instant>>>>,
+    p2p_pool: P2pPool,
     /// Single-flight cold discovery; hot reads never wait for a background refresh.
     engine_info: Arc<DashMap<String, Arc<OnceCell<Value>>>>,
     info_refresh_task: tokio::task::JoinHandle<()>,
@@ -557,7 +559,7 @@ impl LMDeployPDRouter {
     async fn refresh_engine_info(
         client: reqwest::Client,
         cache: Arc<DashMap<String, Arc<OnceCell<Value>>>>,
-        connections: Arc<DashMap<ConnectionKey, Arc<OnceCell<Instant>>>>,
+        connections: P2pPool,
         url: String,
         previous: Arc<OnceCell<Value>>,
     ) {
