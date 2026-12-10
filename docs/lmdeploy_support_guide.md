@@ -85,9 +85,14 @@ v4 `pd_handoff` 和完整 `prompt_token_ids`，D 复用这些 IDs 并返回最�
 已有 Authorization 优先。后端认证继续使用 `OPENAI_API_KEY`。
 
 `POST /v1/messages/count_tokens`、`POST /v1/encode` 和 `GET /anthropic/v1/models`
-只转发到一个可用节点，优先 P，再选择 D，不建立迁移连接。Responses 的后台生成、
-历史响应引用和存储操作仍受 LMDeploy 后端能力限制。使用新增 PD 接口时需同时升级
-router、Prefill 和 Decode。
+只转发到一个可用节点，优先 P，再选择 D，不建立迁移连接。
+
+Responses 请求需要在 `input` 中携带本次生成所需的完整上下文；客户端每轮携带相关
+历史消息即可进行多轮对话。当前 LMDeploy 后端尚未实现服务端管理的 Responses 状态，
+包括 `previous_response_id` 引用历史响应、`conversation` 管理会话、响应存储及后续
+查询/删除，以及 `background=true` 后台生成和按响应 ID 取消后台任务。
+这些后端限制同时适用于 PD 和非 PD 部署。使用新增 PD 接口时需同时升级 router、
+Prefill 和 Decode。
 
 **Fix**: 在 `GenerateRequest` 结构体末尾添加：
 ```rust
@@ -470,9 +475,10 @@ curl http://ROUTER_IP:30000/nodes/status
 # }
 ```
 
-此后向 Router 的 `/v1/chat/completions` 或 `/v1/completions` 发请求即可触发
-Prefill、KV cache migration、Decode 两阶段流程。LMDeploy PD 模式下 `/generate`
-和 `/v1/responses` 不具备 migration 元数据，Router 会返回 `501 Not Implemented`。
+此后向 Router 的 `/v1/chat/completions`、`/v1/completions`、`/v1/responses` 或
+`/v1/messages` 发生成请求即可触发 Prefill、KV cache migration、Decode 两阶段流程。
+LMDeploy PD 模式下 `/generate` 仍返回 `501 Not Implemented`。
+Responses 的服务端状态管理限制见 2.2 节，同时适用于 PD 和非 PD 部署。
 
 ### 5.7 注册管理接口
 
@@ -643,8 +649,11 @@ pytest -v py_test/integration/lmdeploy/test_rest_api.py
 - 普通 Router 拒绝 Prefill role，PD Router 拒绝 Hybrid role。
 - Prefill role=2 与 Decode role=3 的 PD 动态注册、重复注册和真实推理。
 - 通过 `--prefill`/`--decode` 静态配置的 PD 真实推理。
-- 静态和动态 PD 模式下 `/generate`、`/v1/responses` 均返回 `501`，避免绕过 KV
-  migration 流程。
+- 静态和动态 PD 模式下 `/generate` 返回 `501`。
+
+Responses/Messages 的 PD 路由、原生 JSON/SSE 响应及辅助接口转发由
+`src/routers/http/lmdeploy_pd_router.rs` 中的
+`native_http_endpoints_share_pd_and_auxiliary_calls_skip_migration` 测试覆盖。
 
 PD 真实测试需要额外配置：
 
