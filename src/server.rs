@@ -174,6 +174,28 @@ fn openai_json_rejection(rejection: JsonRejection) -> Response {
     }
 }
 
+/// Format known oversized Anthropic requests before RequestBodyLimitLayer rejects them.
+async fn anthropic_body_limit(
+    State(limit): State<usize>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if is_anthropic_path(request.uri().path())
+        && request
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+            .is_some_and(|length| length > limit)
+    {
+        return error_response(
+            request.uri().path(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body exceeds the configured size limit",
+        );
+    }
+    next.run(request).await
+}
+
 /// Authenticate before body extraction, while retaining the original forwarding headers.
 struct AuthenticatedHeaders(http::HeaderMap);
 
@@ -411,16 +433,14 @@ async fn native_json_request(
     let anthropic = is_anthropic_path(uri.path());
     let body = match body {
         Ok(Json(body)) => body,
-        Err(rejection)
-            if anthropic
-                && matches!(
-                    rejection,
-                    JsonRejection::JsonDataError(_)
-                        | JsonRejection::JsonSyntaxError(_)
-                        | JsonRejection::MissingJsonContentType(_)
-                ) =>
-        {
-            return error_response(uri.path(), StatusCode::BAD_REQUEST, rejection.body_text());
+        Err(rejection) if anthropic => {
+            let status = match rejection {
+                JsonRejection::JsonDataError(_)
+                | JsonRejection::JsonSyntaxError(_)
+                | JsonRejection::MissingJsonContentType(_) => StatusCode::BAD_REQUEST,
+                _ => rejection.status(),
+            };
+            return error_response(uri.path(), status, rejection.body_text());
         }
         Err(rejection) => return openai_json_rejection(rejection),
     };
@@ -1112,6 +1132,10 @@ pub fn build_app_with_request_tracing(
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            max_payload_size,
+            anthropic_body_limit,
         ));
 
     let base_app = if enable_request_tracing {

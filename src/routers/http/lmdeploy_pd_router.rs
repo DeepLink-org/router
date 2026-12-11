@@ -1309,26 +1309,29 @@ impl LMDeployPDRouter {
         if *method == Method::POST {
             request = request.json(&body);
         }
-        let response = otel_http::send_client_request(
-            request,
-            headers,
-            ClientRequestOptions {
-                method: method.as_str(),
-                url: &url,
-                route: Some(path),
-                request_phase: None,
-            },
-        )
+        let response = async {
+            let response = otel_http::send_client_request(
+                request,
+                headers,
+                ClientRequestOptions {
+                    method: method.as_str(),
+                    url: &url,
+                    route: Some(path),
+                    request_phase: None,
+                },
+            )
+            .await?;
+            let status = response.status();
+            let headers = header_utils::preserve_response_headers(response.headers());
+            // Auxiliary responses are finite JSON bodies; finish reading before sending headers.
+            let mut output = Response::new(Body::from(response.bytes().await?));
+            *output.status_mut() = status;
+            *output.headers_mut() = headers;
+            Ok::<_, reqwest::Error>(output)
+        }
         .await;
         match response {
-            Ok(response) => {
-                let status = response.status();
-                let headers = header_utils::preserve_response_headers(response.headers());
-                let mut output = Response::new(Body::from_stream(response.bytes_stream()));
-                *output.status_mut() = status;
-                *output.headers_mut() = headers;
-                output
-            }
+            Ok(response) => response,
             Err(error) => error_response(
                 path,
                 if error.is_timeout() {
@@ -1738,6 +1741,91 @@ mod tests {
             })).with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, state, task)
+    }
+
+    #[tokio::test]
+    async fn auxiliary_body_failures_return_protocol_errors_before_sending_headers() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use axum::{body::to_bytes, routing::get, Router};
+        use futures::StreamExt;
+
+        for timeout in [true, false] {
+            let worker = Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .fallback(move || async move {
+                    let body = futures::stream::once(async {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{"))
+                    })
+                    .chain(futures::stream::once(async move {
+                        if timeout {
+                            futures::future::pending().await
+                        } else {
+                            // Ensure the 200 headers and first body chunk reach the client.
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Err(std::io::Error::other("Worker disconnected"))
+                        }
+                    }));
+                    (
+                        [("content-type", "application/json")],
+                        Body::from_stream(body),
+                    )
+                });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+            let context = Arc::new(
+                AppContext::new(
+                    RouterConfig::default(),
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_millis(200))
+                        .build()
+                        .unwrap(),
+                    10,
+                    None,
+                    vec![],
+                )
+                .unwrap(),
+            );
+            let router = LMDeployPDRouter::new(
+                vec![url],
+                vec![],
+                LMDeployMigrationProtocol::Rdma,
+                None,
+                false,
+                &context,
+            )
+            .await
+            .unwrap();
+            for (method, path) in [
+                (Method::POST, "/v1/messages/count_tokens"),
+                (Method::POST, "/v1/encode"),
+                (Method::GET, "/anthropic/v1/models"),
+            ] {
+                let response = router
+                    .route_transparent(None, path, &method, json!({}))
+                    .await;
+                assert_eq!(
+                    response.status(),
+                    if timeout {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
+                    "{path}: timeout={timeout}"
+                );
+                assert_eq!(response.headers()["content-type"], "application/json");
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                if path == "/v1/encode" {
+                    assert_eq!(body["error"]["type"], "server_error");
+                } else {
+                    assert_eq!(body["type"], "error");
+                    assert_eq!(body["error"]["type"], "api_error");
+                }
+            }
+            task.abort();
+        }
     }
 
     #[tokio::test]
