@@ -14,6 +14,7 @@ use crate::config::{LMDeployMigrationProtocol, LMDeployRdmaConfig, LMDeployRdmaL
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::PolicyRegistry;
+use crate::protocols::error_response;
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
 use async_trait::async_trait;
 use axum::{
@@ -21,7 +22,6 @@ use axum::{
     extract::Request,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -919,6 +919,9 @@ impl LMDeployPDRouter {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+                    if error.is_timeout() {
+                        return Err(PDRouterError::Timeout { url: prefill_url });
+                    }
                     return Err(PDRouterError::NetworkError {
                         message: format!(
                             "Failed to read prefill response from {}: {}",
@@ -1121,12 +1124,15 @@ impl LMDeployPDRouter {
                 })
         } else {
             let decode_headers = header_utils::preserve_response_headers(decode_response.headers());
-            let body = decode_response
-                .bytes()
-                .await
-                .map_err(|e| PDRouterError::NetworkError {
-                    message: format!("Failed to read decode response: {}", e),
-                })?;
+            let body = decode_response.bytes().await.map_err(|error| {
+                if error.is_timeout() {
+                    PDRouterError::Timeout { url: decode_url }
+                } else {
+                    PDRouterError::NetworkError {
+                        message: format!("Failed to read decode response: {}", error),
+                    }
+                }
+            })?;
             drop(cache_guard);
             let mut response_builder = axum::http::Response::builder().status(status);
             for (name, value) in decode_headers.iter() {
@@ -1149,7 +1155,7 @@ impl LMDeployPDRouter {
         _model_id: Option<&str>,
     ) -> Response {
         if !request_json.is_object() {
-            return Self::error_response(
+            return error_response(
                 path,
                 StatusCode::BAD_REQUEST,
                 "Request body must be a JSON object",
@@ -1159,14 +1165,14 @@ impl LMDeployPDRouter {
             .get("stream")
             .is_some_and(|value| !value.is_null() && !value.is_boolean())
         {
-            return Self::error_response(path, StatusCode::BAD_REQUEST, "stream must be a boolean");
+            return error_response(path, StatusCode::BAD_REQUEST, "stream must be a boolean");
         }
         let prefill_workers = self.pd_router.worker_registry.get_prefill_workers();
         let decode_workers = self.pd_router.worker_registry.get_decode_workers();
 
         if (!self.dummy_prefill && prefill_workers.is_empty()) || decode_workers.is_empty() {
             RouterMetrics::record_pd_error("server_selection");
-            return Self::error_response(
+            return error_response(
                 path,
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!(
@@ -1204,7 +1210,7 @@ impl LMDeployPDRouter {
                 Some(idx) => idx,
                 None => {
                     RouterMetrics::record_pd_error("server_selection");
-                    return Self::error_response(
+                    return error_response(
                         path,
                         StatusCode::SERVICE_UNAVAILABLE,
                         "Prefill policy failed to select a worker",
@@ -1225,7 +1231,7 @@ impl LMDeployPDRouter {
             Some(idx) => idx,
             None => {
                 RouterMetrics::record_pd_error("server_selection");
-                return Self::error_response(
+                return error_response(
                     path,
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Decode policy failed to select a worker",
@@ -1267,25 +1273,9 @@ impl LMDeployPDRouter {
                 } else {
                     StatusCode::BAD_GATEWAY
                 };
-                Self::error_response(path, status, format!("Request processing failed: {e}"))
+                error_response(path, status, format!("Request processing failed: {e}"))
             }
         }
-    }
-
-    fn error_response(path: &str, status: StatusCode, message: impl Into<String>) -> Response {
-        let anthropic = path.starts_with("/v1/messages") || path.starts_with("/anthropic/");
-        let error_type = if status.is_client_error() {
-            "invalid_request_error"
-        } else if anthropic {
-            "api_error"
-        } else {
-            "server_error"
-        };
-        let mut body = json!({"error": {"type": error_type, "message": message.into()}});
-        if anthropic {
-            body["type"] = json!("error");
-        }
-        (status, Json(body)).into_response()
     }
 
     /// Tokenization and model metadata need one available worker, without a PD reservation or handshake.
@@ -1299,7 +1289,7 @@ impl LMDeployPDRouter {
         let mut workers = self.pd_router.worker_registry.get_prefill_workers();
         workers.extend(self.pd_router.worker_registry.get_decode_workers());
         let Some(worker) = workers.into_iter().find(|worker| worker.is_available()) else {
-            return Self::error_response(
+            return error_response(
                 path,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No workers available",
@@ -1339,7 +1329,7 @@ impl LMDeployPDRouter {
                 *output.headers_mut() = headers;
                 output
             }
-            Err(error) => Self::error_response(
+            Err(error) => error_response(
                 path,
                 if error.is_timeout() {
                     StatusCode::GATEWAY_TIMEOUT
@@ -1492,7 +1482,7 @@ impl RouterTrait for LMDeployPDRouter {
                 self.process_lmd_request(headers, body, "/v1/responses", model_id)
                     .await
             }
-            Err(error) => Self::error_response(
+            Err(error) => error_response(
                 "/v1/responses",
                 StatusCode::INTERNAL_SERVER_ERROR,
                 error.to_string(),
@@ -1671,6 +1661,8 @@ mod tests {
         request_started: tokio::sync::Notify,
         request_resume: tokio::sync::Notify,
         requests: std::sync::Mutex<Vec<(String, HeaderMap, Value)>>,
+        response_override: std::sync::RwLock<Option<(StatusCode, HeaderMap, Vec<u8>)>>,
+        stall_body: std::sync::atomic::AtomicBool,
     }
 
     async fn peer_server() -> (String, Arc<PeerState>, tokio::task::JoinHandle<()>) {
@@ -1723,6 +1715,13 @@ mod tests {
                     s.request_started.notify_one();
                     s.request_resume.notified().await;
                 }
+                if s.stall_body.load(SeqCst) {
+                    let pending = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+                    return ([("content-type", "application/json")], Body::from_stream(pending)).into_response();
+                }
+                if let Some((status, headers, bytes)) = s.response_override.read().unwrap().as_ref() {
+                    return (*status, headers.clone(), bytes.clone()).into_response();
+                }
                 if body["model"] == "reject" {
                     return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"invalid model"}}))).into_response();
                 }
@@ -1739,6 +1738,86 @@ mod tests {
             })).with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, state, task)
+    }
+
+    #[tokio::test]
+    async fn native_pd_preserves_encoded_bodies_and_classifies_body_timeouts() {
+        use crate::{config::RouterConfig, server::AppContext};
+        use axum::body::to_bytes;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (p, ps, pt) = peer_server().await;
+        let (d, ds, dt) = peer_server().await;
+        let context = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::builder()
+                    .timeout(Duration::from_millis(200))
+                    .build()
+                    .unwrap(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = LMDeployPDRouter::new(
+            vec![p],
+            vec![d],
+            LMDeployMigrationProtocol::Rdma,
+            None,
+            false,
+            &context,
+        )
+        .await
+        .unwrap();
+        // gzip-compressed {}. Preserve both the encoding and the exact wire bytes.
+        let encoded = vec![
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 171, 174, 5, 0, 67, 191, 166, 163, 2, 0, 0, 0,
+        ];
+        let headers = HeaderMap::from_iter([
+            (
+                http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            ),
+            (http::header::CONTENT_ENCODING, "gzip".parse().unwrap()),
+        ]);
+        for (peer, status, path, stream) in [
+            (&ds, StatusCode::OK, "/v1/messages", false),
+            (&ds, StatusCode::OK, "/v1/messages", true),
+            (&ps, StatusCode::BAD_REQUEST, "/v1/responses", false),
+            (&ps, StatusCode::OK, "/v1/messages/count_tokens", false),
+        ] {
+            *peer.response_override.write().unwrap() =
+                Some((status, headers.clone(), encoded.clone()));
+            let response = router
+                .route_transparent(None, path, &Method::POST, json!({"stream":stream}))
+                .await;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["content-encoding"], "gzip");
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+                encoded
+            );
+            *peer.response_override.write().unwrap() = None;
+        }
+        for peer in [&ps, &ds] {
+            peer.stall_body.store(true, SeqCst);
+            let response = router
+                .process_lmd_request(None, json!({}), "/v1/messages", None)
+                .await;
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"]["type"], "api_error");
+            peer.stall_body.store(false, SeqCst);
+        }
+        for worker in context.worker_registry.get_all() {
+            assert_eq!(worker.load(), 0);
+        }
+        pt.abort();
+        dt.abort();
     }
 
     #[tokio::test]

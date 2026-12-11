@@ -7,6 +7,7 @@ use crate::{
     middleware::{self, QueuedRequest, TokenBucket},
     policies::PolicyRegistry,
     protocols::{
+        error_response, is_anthropic_path,
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, ErrorDetail, ErrorResponse,
             GenerateRequest, InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
@@ -21,7 +22,8 @@ use crate::{
 };
 use axum::{
     extract::{
-        rejection::JsonRejection, DefaultBodyLimit, OriginalUri, Path, Query, Request, State,
+        rejection::JsonRejection, DefaultBodyLimit, FromRequestParts, OriginalUri, Path, Query,
+        Request, State,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -172,34 +174,36 @@ fn openai_json_rejection(rejection: JsonRejection) -> Response {
     }
 }
 
-fn transparent_request_error(path: &str, message: String) -> Response {
-    if matches!(path, "/v1/messages" | "/v1/messages/count_tokens") {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "type": "error",
-                "error": {"type": "invalid_request_error", "message": message},
-            })),
-        )
-            .into_response()
-    } else {
-        (StatusCode::BAD_REQUEST, message).into_response()
+/// Authenticate before body extraction, while retaining the original forwarding headers.
+struct AuthenticatedHeaders(http::HeaderMap);
+
+impl FromRequestParts<Arc<AppState>> for AuthenticatedHeaders {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let mut auth_headers = parts.headers.clone();
+        if is_anthropic_path(parts.uri.path()) {
+            use_anthropic_api_key(&mut auth_headers);
+        }
+        authorize_request(state, &auth_headers)
+            .await
+            .map_err(|response| {
+                error_response(parts.uri.path(), response.status(), AUTH_FAILURE_MESSAGE)
+            })?;
+        Ok(Self(parts.headers.clone()))
     }
 }
 
 /// Transparent proxy handler for unmatched routes
 /// Routes requests through the router's route_transparent method
-async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let mut headers = req.headers().clone();
-    if req.uri().path().starts_with("/anthropic/") {
-        use_anthropic_api_key(&mut headers);
-    }
-
-    // Check authorization
-    if let Err(response) = authorize_request(&state, &headers).await {
-        return response;
-    }
-
+async fn transparent_proxy_handler(
+    State(state): State<Arc<AppState>>,
+    AuthenticatedHeaders(headers): AuthenticatedHeaders,
+    req: Request,
+) -> Response {
     // Extract path and method
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -208,7 +212,11 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
     let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            return transparent_request_error(&path, format!("Failed to read request body: {}", e));
+            return error_response(
+                &path,
+                StatusCode::BAD_REQUEST,
+                format!("Failed to read request body: {}", e),
+            );
         }
     };
 
@@ -219,7 +227,11 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
         match serde_json::from_slice(&body_bytes) {
             Ok(json) => json,
             Err(e) => {
-                return transparent_request_error(&path, format!("Invalid JSON body: {}", e));
+                return error_response(
+                    &path,
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid JSON body: {}", e),
+                );
             }
         }
     };
@@ -393,10 +405,10 @@ async fn v1_rerank(
 async fn native_json_request(
     State(state): State<Arc<AppState>>,
     OriginalUri(uri): OriginalUri,
-    mut headers: http::HeaderMap,
+    AuthenticatedHeaders(headers): AuthenticatedHeaders,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let anthropic = uri.path().starts_with("/v1/messages");
+    let anthropic = is_anthropic_path(uri.path());
     let body = match body {
         Ok(Json(body)) => body,
         Err(rejection)
@@ -408,26 +420,10 @@ async fn native_json_request(
                         | JsonRejection::MissingJsonContentType(_)
                 ) =>
         {
-            return transparent_request_error(uri.path(), rejection.body_text());
+            return error_response(uri.path(), StatusCode::BAD_REQUEST, rejection.body_text());
         }
         Err(rejection) => return openai_json_rejection(rejection),
     };
-    if anthropic {
-        use_anthropic_api_key(&mut headers);
-    }
-    if let Err(response) = authorize_request(&state, &headers).await {
-        if anthropic {
-            return (
-                response.status(),
-                Json(json!({"type":"error", "error": {
-                    "type":"authentication_error", "message": AUTH_FAILURE_MESSAGE
-                }})),
-            )
-                .into_response();
-        }
-        return response;
-    }
-
     state
         .router
         .route_transparent(Some(&headers), uri.path(), &http::Method::POST, body)
@@ -1434,7 +1430,13 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
         tower_http::cors::CorsLayer::new()
             .allow_origin(origins)
             .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
-            .allow_headers([http::header::CONTENT_TYPE, http::header::AUTHORIZATION])
+            .allow_headers([
+                http::header::CONTENT_TYPE,
+                http::header::AUTHORIZATION,
+                http::header::HeaderName::from_static("anthropic-version"),
+                http::header::HeaderName::from_static("anthropic-beta"),
+                http::header::HeaderName::from_static("x-api-key"),
+            ])
             .expose_headers([http::header::HeaderName::from_static("x-request-id")])
     };
 
