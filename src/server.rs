@@ -7,6 +7,7 @@ use crate::{
     middleware::{self, QueuedRequest, TokenBucket},
     policies::PolicyRegistry,
     protocols::{
+        error_response, is_anthropic_path,
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, ErrorDetail, ErrorResponse,
             GenerateRequest, InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
@@ -20,7 +21,10 @@ use crate::{
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
 };
 use axum::{
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, Request, State},
+    extract::{
+        rejection::JsonRejection, DefaultBodyLimit, FromRequestParts, OriginalUri, Path, Query,
+        Request, State,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -170,31 +174,58 @@ fn openai_json_rejection(rejection: JsonRejection) -> Response {
     }
 }
 
-fn transparent_request_error(path: &str, message: String) -> Response {
-    if matches!(path, "/v1/messages" | "/v1/messages/count_tokens") {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "type": "error",
-                "error": {"type": "invalid_request_error", "message": message},
-            })),
-        )
-            .into_response()
-    } else {
-        (StatusCode::BAD_REQUEST, message).into_response()
+/// Format known oversized Anthropic requests before RequestBodyLimitLayer rejects them.
+async fn anthropic_body_limit(
+    State(limit): State<usize>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if is_anthropic_path(request.uri().path())
+        && request
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+            .is_some_and(|length| length > limit)
+    {
+        return error_response(
+            request.uri().path(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body exceeds the configured size limit",
+        );
+    }
+    next.run(request).await
+}
+
+/// Authenticate before body extraction, while retaining the original forwarding headers.
+struct AuthenticatedHeaders(http::HeaderMap);
+
+impl FromRequestParts<Arc<AppState>> for AuthenticatedHeaders {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let mut auth_headers = parts.headers.clone();
+        if is_anthropic_path(parts.uri.path()) {
+            use_anthropic_api_key(&mut auth_headers);
+        }
+        authorize_request(state, &auth_headers)
+            .await
+            .map_err(|response| {
+                error_response(parts.uri.path(), response.status(), AUTH_FAILURE_MESSAGE)
+            })?;
+        Ok(Self(parts.headers.clone()))
     }
 }
 
 /// Transparent proxy handler for unmatched routes
 /// Routes requests through the router's route_transparent method
-async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let headers = req.headers().clone();
-
-    // Check authorization
-    if let Err(response) = authorize_request(&state, &headers).await {
-        return response;
-    }
-
+async fn transparent_proxy_handler(
+    State(state): State<Arc<AppState>>,
+    AuthenticatedHeaders(headers): AuthenticatedHeaders,
+    req: Request,
+) -> Response {
     // Extract path and method
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -203,7 +234,11 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
     let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            return transparent_request_error(&path, format!("Failed to read request body: {}", e));
+            return error_response(
+                &path,
+                StatusCode::BAD_REQUEST,
+                format!("Failed to read request body: {}", e),
+            );
         }
     };
 
@@ -214,7 +249,11 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
         match serde_json::from_slice(&body_bytes) {
             Ok(json) => json,
             Err(e) => {
-                return transparent_request_error(&path, format!("Invalid JSON body: {}", e));
+                return error_response(
+                    &path,
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid JSON body: {}", e),
+                );
             }
         }
     };
@@ -384,23 +423,44 @@ async fn v1_rerank(
         .await
 }
 
-async fn v1_responses(
+/// Keep native request bodies intact; each backend owns its protocol validation.
+async fn native_json_request(
     State(state): State<Arc<AppState>>,
-    headers: http::HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    AuthenticatedHeaders(headers): AuthenticatedHeaders,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
+    let anthropic = is_anthropic_path(uri.path());
     let body = match body {
         Ok(Json(body)) => body,
+        Err(rejection) if anthropic => {
+            let status = match rejection {
+                JsonRejection::JsonDataError(_)
+                | JsonRejection::JsonSyntaxError(_)
+                | JsonRejection::MissingJsonContentType(_) => StatusCode::BAD_REQUEST,
+                _ => rejection.status(),
+            };
+            return error_response(uri.path(), status, rejection.body_text());
+        }
         Err(rejection) => return openai_json_rejection(rejection),
     };
-    if let Err(response) = authorize_request(&state, &headers).await {
-        return response;
-    }
-
     state
         .router
-        .route_transparent(Some(&headers), "/v1/responses", &http::Method::POST, body)
+        .route_transparent(Some(&headers), uri.path(), &http::Method::POST, body)
         .await
+}
+
+fn use_anthropic_api_key(headers: &mut http::HeaderMap) {
+    if !headers.contains_key(http::header::AUTHORIZATION) {
+        if let Some(key) = headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Ok(value) = format!("Bearer {key}").parse() {
+                headers.insert(http::header::AUTHORIZATION, value);
+            }
+        }
+    }
 }
 
 async fn v1_embeddings(
@@ -1015,7 +1075,11 @@ pub fn build_app_with_request_tracing(
         .route("/v1/completions", post(v1_completions))
         .route("/rerank", post(rerank))
         .route("/v1/rerank", post(v1_rerank))
-        .route("/v1/responses", post(v1_responses))
+        .route("/v1/responses", post(native_json_request))
+        .route("/v1/messages", post(native_json_request))
+        .route("/v1/messages/count_tokens", post(native_json_request))
+        .route("/v1/encode", post(native_json_request))
+        .route("/anthropic/v1/models", get(transparent_proxy_handler))
         .route("/v1/embeddings", post(v1_embeddings))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
@@ -1068,6 +1132,10 @@ pub fn build_app_with_request_tracing(
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            max_payload_size,
+            anthropic_body_limit,
         ));
 
     let base_app = if enable_request_tracing {
@@ -1079,19 +1147,6 @@ pub fn build_app_with_request_tracing(
     let base_app = base_app
         .layer(middleware::RequestIdLayer::new(request_id_headers))
         .layer(create_cors_layer(cors_allowed_origins));
-
-    // Messages uses transparent forwarding. Trace its inference POST on the same
-    // handler and preserve the existing fallback for other methods.
-    let base_app = if enable_transparent_proxy && enable_request_tracing {
-        base_app.route(
-            "/v1/messages",
-            post(transparent_proxy_handler)
-                .layer(middleware::create_logging_layer())
-                .fallback(transparent_proxy_handler),
-        )
-    } else {
-        base_app
-    };
 
     // Choose fallback based on transparent proxy mode
     if enable_transparent_proxy {
@@ -1399,7 +1454,13 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
         tower_http::cors::CorsLayer::new()
             .allow_origin(origins)
             .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
-            .allow_headers([http::header::CONTENT_TYPE, http::header::AUTHORIZATION])
+            .allow_headers([
+                http::header::CONTENT_TYPE,
+                http::header::AUTHORIZATION,
+                http::header::HeaderName::from_static("anthropic-version"),
+                http::header::HeaderName::from_static("anthropic-beta"),
+                http::header::HeaderName::from_static("x-api-key"),
+            ])
             .expose_headers([http::header::HeaderName::from_static("x-request-id")])
     };
 

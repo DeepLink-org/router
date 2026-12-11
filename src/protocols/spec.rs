@@ -1535,6 +1535,7 @@ impl ResponsesResponse {
                 ToolChoice::Value(ToolChoiceValue::Required) => "required".to_string(),
                 ToolChoice::Value(ToolChoiceValue::None) => "none".to_string(),
                 ToolChoice::Function { .. } => "function".to_string(),
+                ToolChoice::AllowedTools { .. } => "allowed_tools".to_string(),
             },
             tools: request.tools.clone(),
         }
@@ -1750,6 +1751,12 @@ pub enum ToolChoice {
         #[serde(rename = "type")]
         tool_type: String, // "function"
         function: FunctionChoice,
+    },
+    AllowedTools {
+        #[serde(rename = "type")]
+        tool_type: String, // "allowed_tools"
+        // Preserve tool references and full definitions; the worker owns their validation.
+        allowed_tools: serde_json::Map<String, Value>,
     },
 }
 

@@ -1,6 +1,6 @@
 use axum::{
     extract::Request, extract::State, http::HeaderValue, http::StatusCode, middleware::Next,
-    response::IntoResponse, response::Response,
+    response::Response,
 };
 use rand::Rng;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 pub use crate::core::token_bucket::TokenBucket;
 
 use crate::metrics::RouterMetrics;
+use crate::protocols::error_response;
 use crate::server::AppState;
 
 /// Generate OpenAI-compatible request ID based on endpoint
@@ -584,6 +585,7 @@ pub async fn concurrency_limit_middleware(
         response
     } else {
         // No tokens available, try to queue if enabled
+        let path = request.uri().path().to_owned();
         if let Some(queue_tx) = &app_state.concurrency_queue_tx {
             debug!("No tokens available, attempting to queue request");
 
@@ -630,7 +632,7 @@ pub async fn concurrency_limit_middleware(
                                     EMBEDDINGS_QUEUE_SIZE.fetch_sub(1, Ordering::Relaxed) - 1;
                                 RouterMetrics::set_embeddings_queue_size(new_val as usize);
                             }
-                            status.into_response()
+                            error_response(&path, status, "Request queue deadline exceeded")
                         }
                         Err(_) => {
                             error!("Queue response channel closed");
@@ -640,18 +642,141 @@ pub async fn concurrency_limit_middleware(
                                     EMBEDDINGS_QUEUE_SIZE.fetch_sub(1, Ordering::Relaxed) - 1;
                                 RouterMetrics::set_embeddings_queue_size(new_val as usize);
                             }
-                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                            error_response(
+                                &path,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Request queue closed",
+                            )
                         }
                     }
                 }
                 Err(_) => {
                     warn!("Request queue is full, returning 429");
-                    StatusCode::TOO_MANY_REQUESTS.into_response()
+                    error_response(
+                        &path,
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Request queue is full",
+                    )
                 }
             }
         } else {
             warn!("No tokens available and queuing is disabled, returning 429");
-            StatusCode::TOO_MANY_REQUESTS.into_response()
+            error_response(
+                &path,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Request concurrency limit exceeded",
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::RouterConfig,
+        routers::RouterFactory,
+        server::{build_app_with_request_tracing, AppContext},
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::Method,
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn native_concurrency_and_queue_rejections_use_protocol_errors() {
+        for path in [
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/anthropic/v1/models",
+            "/v1/responses",
+        ] {
+            for mode in ["saturated", "full", "timeout", "closed"] {
+                let context = Arc::new(
+                    AppContext::new(
+                        RouterConfig::default(),
+                        reqwest::Client::new(),
+                        0,
+                        None,
+                        vec![],
+                    )
+                    .unwrap(),
+                );
+                let mut state = AppState {
+                    router: RouterFactory::create_router(&context).await.unwrap().into(),
+                    context,
+                    concurrency_queue_tx: None,
+                    router_manager: None,
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedRequest>(1);
+                let expected = match mode {
+                    "saturated" => StatusCode::TOO_MANY_REQUESTS,
+                    "full" => {
+                        let (permit_tx, _) = tokio::sync::oneshot::channel();
+                        tx.try_send(QueuedRequest {
+                            queued_at: Instant::now(),
+                            permit_tx,
+                        })
+                        .unwrap();
+                        state.concurrency_queue_tx = Some(tx);
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                    _ => {
+                        state.concurrency_queue_tx = Some(tx);
+                        tokio::spawn(async move {
+                            let queued = rx.recv().await.unwrap();
+                            if mode == "timeout" {
+                                queued
+                                    .permit_tx
+                                    .send(Err(StatusCode::REQUEST_TIMEOUT))
+                                    .unwrap();
+                            }
+                        });
+                        StatusCode::from_u16(if mode == "timeout" { 408 } else { 500 }).unwrap()
+                    }
+                };
+                let response = build_app_with_request_tracing(
+                    Arc::new(state),
+                    4096,
+                    vec![],
+                    vec![],
+                    true,
+                    false,
+                )
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .method(if path.starts_with("/anthropic/") {
+                            Method::GET
+                        } else {
+                            Method::POST
+                        })
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), expected, "{path}: {mode}");
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                let anthropic = path != "/v1/responses";
+                if anthropic {
+                    assert_eq!(body["type"], "error");
+                }
+                assert_eq!(
+                    body["error"]["type"],
+                    match expected {
+                        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+                        StatusCode::REQUEST_TIMEOUT => "invalid_request_error",
+                        _ if anthropic => "api_error",
+                        _ => "server_error",
+                    }
+                );
+            }
         }
     }
 }
