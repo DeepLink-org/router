@@ -11,9 +11,10 @@ use super::load_tracking::{RunningLoadGuard, TrackedBodyStream};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError};
 use crate::config::{LMDeployMigrationProtocol, LMDeployRdmaConfig, LMDeployRdmaLinkType};
+use crate::core::Worker;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-use crate::policies::PolicyRegistry;
+use crate::policies::{LoadBalancingPolicy, PolicyRegistry, RoundRobinPolicy};
 use crate::protocols::error_response;
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
 use async_trait::async_trait;
@@ -44,6 +45,8 @@ pub struct LMDeployPDRouter {
     http_client: reqwest::Client,
     /// Policy registry for load balancing
     policy_registry: Arc<PolicyRegistry>,
+    /// Rotate auxiliary requests independently of generation scheduling.
+    auxiliary_policy: RoundRobinPolicy,
     /// KV migration protocol (rdma/nvlink)
     migration_protocol: LMDeployMigrationProtocol,
     /// Optional RDMA configuration
@@ -230,6 +233,7 @@ impl LMDeployPDRouter {
             pd_router,
             http_client,
             policy_registry: ctx.policy_registry.clone(),
+            auxiliary_policy: RoundRobinPolicy::new(),
             migration_protocol,
             rdma_config,
             dummy_prefill,
@@ -1286,16 +1290,20 @@ impl LMDeployPDRouter {
         method: &Method,
         body: Value,
     ) -> Response {
-        let mut workers = self.pd_router.worker_registry.get_prefill_workers();
-        workers.extend(self.pd_router.worker_registry.get_decode_workers());
-        let Some(worker) = workers.into_iter().find(|worker| worker.is_available()) else {
+        let registry = &self.pd_router.worker_registry;
+        let select_url = |workers: Vec<Arc<dyn Worker>>| {
+            let index = self.auxiliary_policy.select_worker(&workers, None)?;
+            Some(workers[index].endpoint_url(path))
+        };
+        let Some(url) = select_url(registry.get_prefill_workers())
+            .or_else(|| select_url(registry.get_decode_workers()))
+        else {
             return error_response(
                 path,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No workers available",
             );
         };
-        let url = worker.endpoint_url(path);
         let mut request = self
             .pd_router
             .client
@@ -1741,6 +1749,69 @@ mod tests {
             })).with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, state, task)
+    }
+
+    #[tokio::test]
+    async fn auxiliary_requests_rotate_within_the_first_available_role() {
+        use crate::{config::RouterConfig, server::AppContext};
+
+        let (p1, ps1, pt1) = peer_server().await;
+        let (p2, ps2, pt2) = peer_server().await;
+        let (d1, ds1, dt1) = peer_server().await;
+        let (d2, ds2, dt2) = peer_server().await;
+        let context = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                reqwest::Client::new(),
+                10,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let router = LMDeployPDRouter::new(
+            vec![p1.clone(), p2.clone()],
+            vec![d1, d2],
+            LMDeployMigrationProtocol::Rdma,
+            None,
+            false,
+            &context,
+        )
+        .await
+        .unwrap();
+        let send = |path| router.route_transparent(None, path, &Method::POST, json!({}));
+        let counts = || [&ps1, &ps2, &ds1, &ds2].map(|s| s.requests.lock().unwrap().len());
+
+        for (i, path) in ["/v1/encode", "/v1/messages/count_tokens"]
+            .into_iter()
+            .enumerate()
+        {
+            for _ in 0..2 {
+                assert_eq!(send(path).await.status(), StatusCode::OK);
+            }
+            assert_eq!(counts(), [i + 1, i + 1, 0, 0]);
+        }
+
+        let registry = &context.worker_registry;
+        registry.get_by_url(&p1).unwrap().set_healthy(false);
+        assert_eq!(send("/v1/encode").await.status(), StatusCode::OK);
+        assert_eq!(counts(), [2, 3, 0, 0]);
+
+        registry.get_by_url(&p2).unwrap().set_healthy(false);
+        for _ in 0..2 {
+            assert_eq!(send("/v1/encode").await.status(), StatusCode::OK);
+        }
+        assert_eq!(counts(), [2, 3, 1, 1]);
+        for worker in registry.get_decode_workers() {
+            worker.set_healthy(false);
+        }
+        assert_eq!(
+            send("/v1/encode").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for task in [pt1, pt2, dt1, dt2] {
+            task.abort();
+        }
     }
 
     #[tokio::test]
