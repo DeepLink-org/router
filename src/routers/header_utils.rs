@@ -41,16 +41,15 @@ fn should_forward_header(name: &str) -> bool {
     // List of headers that should NOT be forwarded (hop-by-hop headers)
     !matches!(
         name,
-        "connection" |
-        "keep-alive" |
-        "proxy-authenticate" |
-        "proxy-authorization" |
-        "te" |
-        "trailers" |
-        "transfer-encoding" |
-        "upgrade" |
-        "content-encoding" | // Let axum/hyper handle encoding
-        "host" // Should not forward the backend's host header
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host" // Should not forward the backend's host header
     )
 }
 

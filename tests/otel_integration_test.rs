@@ -269,12 +269,15 @@ async fn test_otel_integration() {
             "baggage should contain userId=alice, got: {backend_baggage}"
         );
 
-        // /v1/messages follows the transparent forwarding path.
+        // /v1/messages forwards its native JSON body to the backend.
         let request = Request::post("/v1/messages?private=query")
+            .header("content-type", "application/json")
             .header("traceparent", &traceparent)
             .body(axum::body::Body::from("{}"))
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
+        // The mock worker has no Messages handler; its 404 proves the request reached it.
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -366,11 +369,13 @@ async fn test_otel_integration() {
         let response = app
             .oneshot(
                 Request::post("/v1/messages")
+                    .header("content-type", "application/json")
                     .body(axum::body::Body::from("{}"))
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();

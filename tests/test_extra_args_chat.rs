@@ -1,5 +1,112 @@
-//! Tests that unknown/extra fields in ChatCompletionRequest are preserved through serde roundtrip.
+//! Tests that chat request fields survive serialization and routing.
+mod common;
+
 use vllm_router_rs::protocols::spec::ChatCompletionRequest;
+
+#[tokio::test]
+async fn test_tool_choice_preserved_through_routed_chat() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+    use vllm_router_rs::{
+        config::{PolicyConfig, RouterConfig, RoutingMode},
+        routers::RouterFactory,
+    };
+
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let worker = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(payload): Json<Value>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(payload.clone()).unwrap();
+                    if payload["stream"] == true {
+                        (
+                            [("content-type", "text/event-stream")],
+                            "data: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({"choices": []})).into_response()
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+    let config = RouterConfig {
+        mode: RoutingMode::Regular {
+            worker_urls: vec![worker_url],
+        },
+        policy: PolicyConfig::RoundRobin,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config.clone());
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    let app = common::test_app::create_test_app(router.into(), context.client.clone(), &config);
+    let tools = json!([
+        {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
+    ]);
+    let mut choices = vec![
+        json!("auto"),
+        json!("required"),
+        json!("none"),
+        json!({"type": "function", "function": {"name": "get_weather"}}),
+    ];
+    for mode in ["auto", "required"] {
+        for allowed_tools in [
+            json!([{"type": "function", "function": {"name": "get_weather"}}]),
+            json!([tools[0]]),
+        ] {
+            choices.push(json!({
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": mode, "tools": allowed_tools}
+            }));
+        }
+    }
+    for choice in choices {
+        for stream in [false, true] {
+            let payload = json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Weather in Shanghai?"}],
+                "tools": tools,
+                "tool_choice": choice,
+                "stream": stream
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{payload}");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            if stream {
+                assert!(body.ends_with(b"data: [DONE]\n\n"));
+            }
+            let forwarded = received.try_recv().unwrap();
+            assert_eq!(forwarded["tool_choice"], choice);
+            assert_eq!(forwarded["tools"], tools);
+            assert_eq!(forwarded["stream"], stream);
+            assert!(received.try_recv().is_err());
+        }
+    }
+    server.abort();
+}
 
 #[test]
 fn test_extra_fields_preserved_on_deserialize() {

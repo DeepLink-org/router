@@ -52,7 +52,7 @@ def _assert_status_entry(status, worker_url, model, role):
     assert entry["speed"] is None
 
 
-def _assert_pd_unsupported_endpoints(config, router_url):
+def _assert_pd_endpoint_support(config, router_url):
     generate = requests.post(
         f"{router_url}/generate",
         json={"prompt": "Hello", "max_tokens": 2},
@@ -65,7 +65,14 @@ def _assert_pd_unsupported_endpoints(config, router_url):
         json={"model": config.model, "input": "Hello", "max_output_tokens": 2},
         timeout=config.request_timeout,
     )
-    assert responses.status_code == 501
+    assert responses.status_code == 200, responses.text
+    payload = responses.json()
+    assert payload["object"] == "response"
+    assert payload["status"] in ("completed", "incomplete")
+    assert isinstance(payload["output"], list)
+    assert payload["usage"]["input_tokens"] > 0
+    assert payload["usage"]["output_tokens"] <= 2
+    assert "pd_handoff" not in payload
 
 
 def test_hybrid_dynamic_registration_is_idempotent_and_routable(
@@ -184,7 +191,7 @@ def test_pd_dynamic_registration_and_inference(
         assert hybrid.status_code == 400
 
         _wait_for_inference(lmdeploy_config, router.url, timeout=120)
-        _assert_pd_unsupported_endpoints(lmdeploy_config, router.url)
+        _assert_pd_endpoint_support(lmdeploy_config, router.url)
     finally:
         lmdeploy_router_factory.stop(router)
 
@@ -211,6 +218,6 @@ def test_pd_static_registration_and_inference(
             lmdeploy_config.pd_decode_url,
         }
         _wait_for_inference(lmdeploy_config, router.url, timeout=120)
-        _assert_pd_unsupported_endpoints(lmdeploy_config, router.url)
+        _assert_pd_endpoint_support(lmdeploy_config, router.url)
     finally:
         lmdeploy_router_factory.stop(router)
